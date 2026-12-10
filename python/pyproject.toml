@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "langchain-autessa"
+version = "0.1.0"
+description = "Autessa for LangChain and LangGraph: firewall middleware, a table and Drive retriever, Autessa agent tools, your deployed agents, Agent Cards payment tools, synthetic data and evaluations."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Autessa, Inc." }]
+keywords = ["langchain", "langgraph", "guardrails", "rag", "evals", "synthetic-data", "payments", "autessa"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Typing :: Typed",
+]
+dependencies = [
+  "langchain>=1.0,<2",
+  "langchain-core>=1.0,<2",
+  "autessa-core>=0.1.0,<0.2",
+  "autessa-firewall>=0.1.0,<0.2",
+  "autessa-rag>=0.1.0,<0.2",
+  "autessa-agents>=0.1.0,<0.2",
+  "autessa-synth>=0.1.0,<0.2",
+  "autessa-evals>=0.1.0,<0.2",
+  "autessa-cards>=0.1.0,<0.2",
+]
+
+[project.urls]
+Homepage = "https://docs.autessa.com"
+
+[tool.hatch.build.targets.wheel]
+packages = ["langchain_autessa"]
+
+[tool.uv.sources]
+# Until the Autessa packages are on PyPI, take them from GitHub. The pinned commit is at or after
+# autessa-python-internal#2, which removed `overrides` from the firewall's inspect().
+autessa-core = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "fb6330ddea51fd46ed372a4de748519784acd7a2", subdirectory = "packages/autessa-core" }
+autessa-evals = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "fb6330ddea51fd46ed372a4de748519784acd7a2", subdirectory = "packages/autessa-evals" }
+autessa-synth = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "fb6330ddea51fd46ed372a4de748519784acd7a2", subdirectory = "packages/autessa-synth" }
+autessa-agents = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "fb6330ddea51fd46ed372a4de748519784acd7a2", subdirectory = "packages/autessa-agents" }
+autessa-firewall = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "fb6330ddea51fd46ed372a4de748519784acd7a2", subdirectory = "packages/autessa-firewall" }
+autessa-rag = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "fb6330ddea51fd46ed372a4de748519784acd7a2", subdirectory = "packages/autessa-rag" }
+autessa-cards = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "fb6330ddea51fd46ed372a4de748519784acd7a2", subdirectory = "packages/autessa-cards" }
+
+[dependency-groups]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "respx>=0.21"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
