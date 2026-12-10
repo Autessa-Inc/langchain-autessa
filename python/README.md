@@ -6,7 +6,7 @@ middleware that checks every prompt, tool, tool call, tool result and reply; a r
 tables and Drive; messaging and approval tools; Agent Cards tools that let an agent ask to pay; your deployed
 Autessa agents as Runnables and tools; a synthetic-data loader; and an evaluations grader and callback. Works with any model provider.
 
-> Private preview. Not yet released.
+> Early release (0.x): APIs may change before 1.0. Not on PyPI yet: install from GitHub as shown below.
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
@@ -66,13 +66,13 @@ Load test data with `AutessaSynthLoader`. Set `AUTESSA_API_KEY` and `ANTHROPIC_A
    Today, install from GitHub, Autessa packages first. The repos are private for now, so you need read access to them. Sign in first: `gh auth login`, then `gh auth setup-git`.
 
    ```bash
-   pip install "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-core"
-   pip install "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-firewall"
-   pip install "autessa-rag @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-rag"
-   pip install "autessa-agents @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-agents"
-   pip install "autessa-synth @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-synth"
-   pip install "autessa-evals @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-evals"
-   pip install "autessa-cards @ git+https://github.com/Autessa-Inc/autessa-python@fb6330ddea51fd46ed372a4de748519784acd7a2#subdirectory=packages/autessa-cards"
+   pip install "autessa-core @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-core"
+   pip install "autessa-firewall @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-firewall"
+   pip install "autessa-rag @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-rag"
+   pip install "autessa-agents @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-agents"
+   pip install "autessa-synth @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-synth"
+   pip install "autessa-evals @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-evals"
+   pip install "autessa-cards @ git+https://github.com/Autessa-Inc/autessa-python@ee1d934b1b671804c17448053ea91095f0481833#subdirectory=packages/autessa-cards"
    pip install "langchain-autessa @ git+https://github.com/Autessa-Inc/langchain-autessa#subdirectory=python" langchain-anthropic
    ```
 

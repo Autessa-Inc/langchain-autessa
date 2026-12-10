@@ -3,7 +3,7 @@
 Agents built on LangChain and LangGraph can be steered by what they read and can leak what they know.
 For teams building those agents, Autessa adds a firewall middleware, a retriever over your Autessa tables and Drive, messaging and approval tools, Agent Cards tools that let an agent ask to pay, your deployed Autessa agents as Runnables and tools, a synthetic-data loader, and an evaluations grader and callback.
 
-> Private preview. Not yet released.
+> Early release (0.x): APIs may change before 1.0. Not on PyPI or npm yet: install from GitHub as shown below.
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 

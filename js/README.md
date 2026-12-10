@@ -2,7 +2,7 @@
 
 Agents built on [LangChain.js](https://js.langchain.com) v1 and LangGraph.js can be steered by what they read and can leak what they know. For TypeScript teams building those agents, Autessa adds a firewall middleware that checks every prompt, tool, tool call, tool result and reply; a retriever over Autessa tables and Drive; messaging and approval tools; Agent Cards tools, so your agent can pay without seeing a card number; your deployed Autessa agents as Runnables and tools; a synthetic-data loader; and an evaluations grader and callback. Works with any model provider.
 
-> Private preview. Not yet released.
+> Early release (0.x): APIs may change before 1.0. Not on npm yet: install from GitHub as shown below.
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
