@@ -39,13 +39,13 @@ packages = ["langchain_autessa"]
 [tool.uv.sources]
 # Until the Autessa packages are on PyPI, take them from GitHub. The pinned commit is at or after
 # autessa-python-internal#2, which removed `overrides` from the firewall's inspect().
-autessa-core = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "105ffa7e6ce0d1802c36e3cd7e3eaa1efba4ec47", subdirectory = "packages/autessa-core" }
-autessa-evals = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "105ffa7e6ce0d1802c36e3cd7e3eaa1efba4ec47", subdirectory = "packages/autessa-evals" }
-autessa-synth = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "105ffa7e6ce0d1802c36e3cd7e3eaa1efba4ec47", subdirectory = "packages/autessa-synth" }
-autessa-agents = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "105ffa7e6ce0d1802c36e3cd7e3eaa1efba4ec47", subdirectory = "packages/autessa-agents" }
-autessa-firewall = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "105ffa7e6ce0d1802c36e3cd7e3eaa1efba4ec47", subdirectory = "packages/autessa-firewall" }
-autessa-rag = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "105ffa7e6ce0d1802c36e3cd7e3eaa1efba4ec47", subdirectory = "packages/autessa-rag" }
-autessa-cards = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "105ffa7e6ce0d1802c36e3cd7e3eaa1efba4ec47", subdirectory = "packages/autessa-cards" }
+autessa-core = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "9e9df586fd97c97eb81d1b9418829e9767e397b7", subdirectory = "packages/autessa-core" }
+autessa-evals = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "9e9df586fd97c97eb81d1b9418829e9767e397b7", subdirectory = "packages/autessa-evals" }
+autessa-synth = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "9e9df586fd97c97eb81d1b9418829e9767e397b7", subdirectory = "packages/autessa-synth" }
+autessa-agents = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "9e9df586fd97c97eb81d1b9418829e9767e397b7", subdirectory = "packages/autessa-agents" }
+autessa-firewall = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "9e9df586fd97c97eb81d1b9418829e9767e397b7", subdirectory = "packages/autessa-firewall" }
+autessa-rag = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "9e9df586fd97c97eb81d1b9418829e9767e397b7", subdirectory = "packages/autessa-rag" }
+autessa-cards = { git = "https://github.com/Autessa-Inc/autessa-python", rev = "9e9df586fd97c97eb81d1b9418829e9767e397b7", subdirectory = "packages/autessa-cards" }
 
 [dependency-groups]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "respx>=0.21"]
