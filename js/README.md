@@ -2,7 +2,7 @@
 
 Agents built on [LangChain.js](https://js.langchain.com) v1 and LangGraph.js can be steered by what they read and can leak what they know. For TypeScript teams building those agents, Autessa adds a firewall middleware that checks every prompt, tool, tool call, tool result and reply; a retriever over Autessa tables and Drive; messaging and approval tools; Agent Cards tools, so your agent can pay without seeing a card number; your deployed Autessa agents as Runnables and tools; a synthetic-data loader; and an evaluations grader and callback. Works with any model provider.
 
-> Early release (0.x): APIs may change before 1.0. Not on npm yet: install from GitHub as shown below.
+> Early release (0.x): APIs may change before 1.0.
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
@@ -53,35 +53,9 @@ Load test data with `AutessaSynthLoader`. Set `AUTESSA_API_KEY` and `ANTHROPIC_A
 
 **1. Install**
 
-Today, nothing is on npm yet, so pack from a clone. Its `vendor/` folder holds the Autessa packages it needs. The repos are private for now, so you need read access to them. Sign in first: `gh auth login`, then `gh auth setup-git`.
-
 ```bash
-git clone https://github.com/Autessa-Inc/langchain-autessa
-cd langchain-autessa/js
-npm ci
-npm pack
-cd ../../your-app
-V=../langchain-autessa/js
-npm install $V/vendor/autessa-core-0.1.0.tgz $V/vendor/autessa-firewall-0.1.0.tgz $V/vendor/autessa-rag-0.1.0.tgz \
-  $V/vendor/autessa-agents-0.1.0.tgz $V/vendor/autessa-synth-0.1.0.tgz $V/vendor/autessa-evals-0.1.0.tgz \
-  $V/vendor/autessa-cards-0.1.0.tgz $V/autessa-langchain-0.1.0.tgz langchain @langchain/core @langchain/anthropic
+npm install @autessa/langchain langchain @langchain/core @langchain/anthropic
 ```
-
-On Windows (PowerShell):
-
-```powershell
-git clone https://github.com/Autessa-Inc/langchain-autessa
-cd langchain-autessa\js
-npm ci
-npm pack
-cd ..\..\your-app
-$V = "..\langchain-autessa\js"
-npm install $V\vendor\autessa-core-0.1.0.tgz $V\vendor\autessa-firewall-0.1.0.tgz $V\vendor\autessa-rag-0.1.0.tgz `
-  $V\vendor\autessa-agents-0.1.0.tgz $V\vendor\autessa-synth-0.1.0.tgz $V\vendor\autessa-evals-0.1.0.tgz `
-  $V\vendor\autessa-cards-0.1.0.tgz $V\autessa-langchain-0.1.0.tgz langchain @langchain/core @langchain/anthropic
-```
-
-After release: `npm install @autessa/langchain langchain @langchain/core @langchain/anthropic`
 
 **2. Set your keys**
 
@@ -359,15 +333,7 @@ npm install
 npm run check      # typecheck, tests, build
 ```
 
-`package.json` declares `@autessa/core`, `@autessa/cards`, `@autessa/firewall`, `@autessa/rag`, `@autessa/agents`, `@autessa/synth` and `@autessa/evals` as `^0.1.0` ranges. Until they are published to npm, `package-lock.json` resolves them to the packed builds in `vendor/*.tgz`, so `npm install` and `npm ci` work offline. After changing those packages in a sibling `autessa-js` checkout, run the local pack step:
-
-```bash
-npm run vendor                 # build and pack from ../autessa-js, then re-pin the lockfile
-npm run vendor -- ../path/to/autessa-js
-npm run vendor:check           # fail if vendor/ differs from what autessa-js would pack now (vendor/SOURCE has the commit)
-```
-
-When the packages are on npm, delete `vendor/` and run `npm install` to resolve the ranges from the registry.
+`package.json` declares `@autessa/core`, `@autessa/cards`, `@autessa/firewall`, `@autessa/rag`, `@autessa/agents`, `@autessa/synth` and `@autessa/evals` as `^0.1.0` ranges, and they come from npm.
 
 ## License
 

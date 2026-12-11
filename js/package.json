@@ -52,9 +52,7 @@
     "build": "tsup",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "check": "npm run typecheck && npm test && npm run build",
-    "vendor": "node scripts/vendor-autessa.mjs",
-    "vendor:check": "node scripts/vendor-autessa.mjs --check"
+    "check": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
     "@autessa/agents": "^0.1.0",
