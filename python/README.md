@@ -6,8 +6,6 @@ middleware that checks every prompt, tool, tool call, tool result and reply; a r
 tables and Drive; messaging and approval tools; Agent Cards tools that let an agent ask to pay; your deployed
 Autessa agents as Runnables and tools; a synthetic-data loader; and an evaluations grader and callback. Works with any model provider.
 
-> Early release (0.x): APIs may change before 1.0.
-
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
 Tested with LangChain v1.4.9 (langchain-core 1.7.6, LangGraph 1.2.20). The JavaScript version is in [`../js`](../js).
@@ -17,7 +15,7 @@ Tested with LangChain v1.4.9 (langchain-core 1.7.6, LangGraph 1.2.20). The JavaS
 | Point | Checked | Where |
 |---|---|---|
 | USER_INPUT | Yes | `before_model`: the last message, when it is the user's |
-| TOOL_DEFINITIONS (**preview**) | Yes, unless `inspect_tool_definitions=False` | `wrap_model_call`: the tools offered to the model, once per distinct set |
+| TOOL_DEFINITIONS | Yes, unless `inspect_tool_definitions=False` | `wrap_model_call`: the tools offered to the model, once per distinct set |
 | TOOL_CALL | Yes | `wrap_model_call`: each tool call the model makes, before the model's message joins the conversation (`wrap_tool_call` checks any it didn't see) |
 | TOOL_RESULT | Yes | `wrap_tool_call`: what the tool returned, before the model reads it |
 | FINAL_RESPONSE | Yes | `wrap_model_call`: the text of each model message, before it joins the conversation, so `invoke`, `stream_mode="updates"` and `stream_mode="values"` only ever show the checked reply. Token streaming (`stream_mode="messages"`), `astream_events` and callbacks get the model's raw tokens before this check, so don't show those to the user |
@@ -126,7 +124,7 @@ Load test data with `AutessaSynthLoader`. Set `AUTESSA_API_KEY` and `ANTHROPIC_A
 | Hook | Phase | What happens when it stops |
 |---|---|---|
 | `before_model`, the last user message | USER_INPUT | The run ends with the safe reply (or the challenge question, unless `on_challenge` collects a verified answer). The model is not called, and the message is replaced in the conversation with `[message removed by the firewall]` (same id), so the model never reads it on a later turn. |
-| `wrap_model_call`, the agent's tools | TOOL_DEFINITIONS (**preview**) | Withheld tools are removed before the model sees them. Checked once per distinct tool set. |
+| `wrap_model_call`, the agent's tools | TOOL_DEFINITIONS | Withheld tools are removed before the model sees them. Checked once per distinct tool set. |
 | `wrap_model_call`, each tool call | TOOL_CALL | The call is removed (it never runs) and the reply says so. On DURESS the tool doesn't run either; see **Duress** below. |
 | `wrap_model_call`, a call to a tool withheld earlier in the session | none (refused locally) | The call is removed without asking the server and reported to `on_verdict` as a `TOOL_CALL` BLOCK with reason `TOOL_WITHHELD` (`TOOL_WITHHELD_VERDICT`). |
 | `wrap_model_call`, the reply text | FINAL_RESPONSE | The reply is replaced with the safe reply. |
@@ -152,9 +150,9 @@ When a check returns `redacted_text` (the firewall masked personal data in it), 
 | `missing_session` | `"refuse"` | What to do when there is no `session_id` and no `configurable.thread_id`. `"refuse"` raises a `ValueError` (`MissingSessionError`) before any firewall call, because a guessed id would let one person's hold, lockout or approval apply to someone else. `"per_call"`: each call, or each conversation the messages identify, is checked on its own; holds, tries and approvals may not carry across turns; a warning is logged once. |
 | `policy_name` | your default policy | Which firewall policy to apply. |
 | `subject_id` | none | Your id for the end user. |
-| `profile` | policy setting | **Preview.** `fast`, `balanced` or `thorough`. |
+| `profile` | policy setting | `fast`, `balanced` or `thorough`. |
 | `safe_reply` | "Sorry, I can't help with that request." | What the user sees when something is stopped, unless the policy sends its own `safe_reply` (that one wins). In monitor mode nothing is stopped or rewritten. |
-| `inspect_tool_definitions` | True | Check tool definitions and withhold blocked tools (**preview**). A tool withheld this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is removed locally (reason `TOOL_WITHHELD`). |
+| `inspect_tool_definitions` | True | Check tool definitions and withhold blocked tools. A tool withheld this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is removed locally (reason `TOOL_WITHHELD`). |
 | `tool_server` | `langchain` | The name recorded as the tools' source, so a later change to a tool is caught. |
 | `checks` | all on | Turn single checks off: `{"user_input", "tool_calls", "tool_results", "final_response"}`. |
 | `on_verdict` | none | Called with a `VerdictEvent(phase, session_id, verdict, tool_name, blocked_tools)` for every check. |
@@ -210,7 +208,7 @@ Each `Document` has the passage as `page_content`, and `id`, `score` and `source
 `metadata["autessaSource"]` is the source Autessa reported for the hit; it never replaces the file path in `source`.
 Options: `table` + `column`, or `drive`; `top_k`; `filters`; `mode`, `path`, `glob` (Drive); `score_threshold`; `api_key`.
 
-### `AutessaToolkit` (preview)
+### `AutessaToolkit`
 
 ```python
 from langchain_autessa import AutessaToolkit
@@ -227,7 +225,7 @@ agent = create_agent(model, tools=toolkit.get_tools(), middleware=[AutessaFirewa
 | `include` | `("builtin", "tenant")` | Built-in tools (search, Drive, SMS, email, approvals), your company's tools, or both. |
 | `only` / `exclude` | all | Pick tools by name. |
 | `session_id` | none | Ties tool runs to a conversation. Optional: the one-off check of the definitions at load uses a fresh random id when you give none. |
-| `inspect_definitions` | True | Check the definitions with the firewall when loading and drop withheld tools (**preview**). |
+| `inspect_definitions` | True | Check the definitions with the firewall when loading and drop withheld tools. |
 | `policy_name` | default policy | The policy for that check. |
 
 When a tool reports an error, or Autessa rejects the call's input (an unknown id, a bad argument), the model gets

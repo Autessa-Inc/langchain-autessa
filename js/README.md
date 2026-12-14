@@ -2,8 +2,6 @@
 
 Agents built on [LangChain.js](https://js.langchain.com) v1 and LangGraph.js can be steered by what they read and can leak what they know. For TypeScript teams building those agents, Autessa adds a firewall middleware that checks every prompt, tool, tool call, tool result and reply; a retriever over Autessa tables and Drive; messaging and approval tools; Agent Cards tools, so your agent can pay without seeing a card number; your deployed Autessa agents as Runnables and tools; a synthetic-data loader; and an evaluations grader and callback. Works with any model provider.
 
-> Early release (0.x): APIs may change before 1.0.
-
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
 Tested with `langchain` 1.3.0 to 1.6.7 and `@langchain/core` 1.3.4 to 1.5.0. The Python version is in [`../python`](../python).
@@ -13,7 +11,7 @@ Tested with `langchain` 1.3.0 to 1.6.7 and `@langchain/core` 1.3.4 to 1.5.0. The
 | Point | Checked | Where |
 |---|---|---|
 | `USER_INPUT` | Yes | `beforeModel`: the last message, when it is the user's |
-| `TOOL_DEFINITIONS` (preview) | Yes, unless `inspectToolDefinitions: false` | `wrapModelCall`: the tools offered to the model, once per distinct set |
+| `TOOL_DEFINITIONS` | Yes, unless `inspectToolDefinitions: false` | `wrapModelCall`: the tools offered to the model, once per distinct set |
 | `TOOL_CALL` | Yes | `wrapModelCall`: each tool call the model makes, before the model's message joins the conversation (`wrapToolCall` checks any it didn't see) |
 | `TOOL_RESULT` | Yes | `wrapToolCall`: what the tool returned, before the model reads it |
 | `FINAL_RESPONSE` | Yes | `wrapModelCall`: the text of each model message, before it joins the conversation, so `invoke`, `streamMode: 'updates'` and `streamMode: 'values'` only ever show the checked reply. Token streaming (`streamMode: 'messages'`), `streamEvents` and callbacks get the model's raw tokens before this check, so don't show those to the user |
@@ -115,7 +113,7 @@ A normal question passes straight through and you get the model's answer.
 | Hook | Phase | What happens on BLOCK |
 |---|---|---|
 | `beforeModel`, last user message | `USER_INPUT` | The run ends with the safe reply (or the challenge question on CHALLENGE, unless `onChallenge` collects a verified answer). The model is not called, and the message is replaced in the conversation with `[message removed by the firewall]` (same id), so the model never reads it on a later turn. |
-| `wrapModelCall`, the agent's tools | `TOOL_DEFINITIONS` (preview) | Poisoned or changed tool definitions are removed before the model sees them. Checked once per distinct tool set. |
+| `wrapModelCall`, the agent's tools | `TOOL_DEFINITIONS` | Poisoned or changed tool definitions are removed before the model sees them. Checked once per distinct tool set. |
 | `wrapModelCall`, each tool call | `TOOL_CALL` | The call is removed (never runs) and the reply says the tool was not allowed. On `DURESS` the tool doesn't run either; see **Duress** below. |
 | `wrapModelCall`, a call to a tool withheld earlier in the session | none (refused locally) | The call is removed without asking the server and reported to `onVerdict` as a `TOOL_CALL` BLOCK with reason `TOOL_WITHHELD`. |
 | `wrapModelCall`, the reply text | `FINAL_RESPONSE` | The reply is replaced in place with the safe reply. |
@@ -140,9 +138,9 @@ When a check returns `redactedText` (the firewall masked personal data in it), t
 | `missingSession` | `'refuse'` | What to do when there is no `sessionId` and no `configurable.thread_id`. `'refuse'` throws a `MissingSessionError` (a `TypeError`) before any firewall call, because a guessed id would let one person's hold, lockout or approval apply to someone else. `'per_call'`: each call, or each conversation the messages identify, is checked on its own; holds, tries and approvals may not carry across turns; a warning is logged once. |
 | `policyName` | your default policy | Which firewall policy to apply. |
 | `subjectId` | none | The end user the conversation is about. |
-| `profile` | policy setting | `fast`, `balanced` or `thorough`: which detection layers run. Preview. |
+| `profile` | policy setting | `fast`, `balanced` or `thorough`: which detection layers run. |
 | `safeReply` | `Sorry, I can't help with that request.` | What the user sees when something is blocked and the policy sends no reply of its own. The policy's `safeReply` from the verdict always wins. |
-| `inspectToolDefinitions` | `true` | Check tool definitions and remove blocked tools. Preview. A tool removed this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is removed locally (reason `TOOL_WITHHELD`). |
+| `inspectToolDefinitions` | `true` | Check tool definitions and remove blocked tools. A tool removed this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is removed locally (reason `TOOL_WITHHELD`). |
 | `toolServer` | `langchain` | Name recorded as the tools' source. Definitions are remembered per source and name, so a later change is caught. |
 | `checks` | all on | Turn single checks off: `{ userInput, toolCalls, toolResults, finalResponse }`. |
 | `onVerdict` | none | Called with `{ phase, sessionId, verdict, toolName?, blockedTools? }` for every check. |
@@ -215,7 +213,7 @@ const agent = createAgent({ model, tools: toolkit.getTools(), middleware: [autes
 | `include` | `['builtin', 'tenant']` | Built-in feature tools (search, Drive, SMS, email, approvals), your company's tools, or both. |
 | `only` / `exclude` | all | Pick tools by name. |
 | `sessionId` | none | Ties tool runs to a conversation. Optional: the one-off check of the definitions at load uses a fresh random id when you give none. |
-| `inspectDefinitions` | `true` | Check the definitions with the firewall when loading and drop blocked tools. Preview. |
+| `inspectDefinitions` | `true` | Check the definitions with the firewall when loading and drop blocked tools. |
 | `policyName` | default policy | Policy for that check. |
 
 When a tool reports an error, or Autessa rejects the call's input (an unknown id, a bad argument), the model receives
