@@ -351,7 +351,7 @@ def _later_flagged_rule(tool_checks: list[int], cid: str):
         if p != "TOOL_CALL":
             return {"action": "ALLOW"}
         tool_checks.append(1)
-        # First challenged; afterwards (without AAF_DURESS_REFUSES_ALL_CHALLENGES) the server only flags it.
+        # First challenged; afterwards this fake server only flags it, to test what the middleware alone remembers.
         return challenge(cid) if len(tool_checks) == 1 else {"action": "FLAG"}
 
     return rule
@@ -398,7 +398,7 @@ async def test_duress_rest_of_session_with_an_async_shared_store():
 
 
 def test_without_a_shared_store_a_rebuilt_middleware_does_not_know():
-    # Best effort only: the backend switch AAF_DURESS_REFUSES_ALL_CHALLENGES is what stops this call.
+    # The middleware alone can't know here; the real firewall refuses this later step itself.
     fw = FakeFirewall(_later_flagged_rule([], "ch-d8"), verify_rule=duress_verify)
     config = {"configurable": {"thread_id": "conv-d8"}}
     refunds.clear()

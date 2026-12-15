@@ -85,9 +85,9 @@ export interface AutessaFirewallMiddlewareOptions {
   /**
    * Where the middleware remembers a duress answer for the rest of the session. Default: in memory, in this
    * middleware instance (at most 1,000 sessions, the least recently used forgotten first). Pass a shared store to
-   * keep it across server instances, restarts and a middleware built per request. Either way this memory is best
-   * effort: the backend switch `AAF_DURESS_REFUSES_ALL_CHALLENGES` is what makes the firewall itself refuse every
-   * later challenge in the session.
+   * keep it across server instances, restarts and a middleware built per request. Either way the Autessa firewall
+   * itself also refuses every later verification step in the session after the duress word; this memory adds the
+   * local refusal on top.
    */
   store?: SessionStore;
 }

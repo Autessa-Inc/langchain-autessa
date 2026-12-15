@@ -260,9 +260,9 @@ describe('onChallenge: the duress word', () => {
     expect([...shared.keys()]).toEqual(['autessa:duress:thread-d5']);
   });
 
-  it('without a shared store a rebuilt middleware does not know; the backend switch covers that', async () => {
+  it('without a shared store a rebuilt middleware does not know; the firewall itself covers that', async () => {
     let toolCalls = 0;
-    // Without AAF_DURESS_REFUSES_ALL_CHALLENGES the server passes the later call (FLAG).
+    // This fake server passes the later call (FLAG), to show what the middleware alone remembers.
     const a = api({ TOOL_CALL: () => (toolCalls++ === 0 ? challenge('ch-d6') : { action: 'FLAG', enforced: true }) }, duressVerify);
     const config = { configurable: { thread_id: 'thread-d6' } };
     const turn = (model: ScriptedModel, client = a.client) =>

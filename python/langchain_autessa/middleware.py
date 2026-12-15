@@ -174,8 +174,8 @@ class _DuressSessions:
     For the rest of the session a challenge isn't asked again (the request gets ``NOT_AVAILABLE``), and the tool
     the duress answer guarded never runs, even when the firewall would now allow it. Kept in ``store`` under
     ``autessa:duress:<session_id>`` as ``{"tools": [...]}``. The default store is in memory, in this middleware,
-    and holds the most recent 1,000 sessions. This memory is best effort; the backend switch
-    ``AAF_DURESS_REFUSES_ALL_CHALLENGES`` is what makes the firewall itself refuse later challenges in the session.
+    and holds the most recent 1,000 sessions. This memory is a second layer: the Autessa firewall itself refuses
+    every later verification step in the session after the duress word, wherever the next request comes from.
     """
 
     def __init__(self, store: SessionStore | None = None) -> None:
@@ -372,7 +372,7 @@ class AutessaFirewallMiddleware(AgentMiddleware):
                                                message is replaced in the conversation, so the
                                                model never reads it later.
     ``wrap_model_call``    TOOL_DEFINITIONS    Withheld tools are removed before the model sees
-                           (preview)           them. Checked once per distinct tool set.
+                                               them. Checked once per distinct tool set.
     ``wrap_model_call``    TOOL_CALL           The call is removed and never runs. On DURESS the
                                                tool doesn't run either, and the model is told only
                                                "That isn't available right now."
@@ -408,7 +408,7 @@ class AutessaFirewallMiddleware(AgentMiddleware):
         policy_name, subject_id: Sent with every check.
         profile: **Preview.** ``fast``, ``balanced`` or ``thorough``.
         safe_reply: What the user sees when something is stopped.
-        inspect_tool_definitions: Check tool definitions (preview). Default True.
+        inspect_tool_definitions: Check tool definitions. Default True.
         tool_server: The name recorded as the tools' source. Default ``langchain``.
         checks: Turn single checks off, for example ``{"tool_results": False}``.
             Keys: ``user_input``, ``tool_calls``, ``tool_results``, ``final_response``.
@@ -448,10 +448,10 @@ class AutessaFirewallMiddleware(AgentMiddleware):
             middleware (at most 1,000 sessions, the least recently used
             forgotten first): lost on restart, not shared between workers,
             and empty in a middleware built per request. Pass a shared store
-            (Redis, your database) to keep it across those. Either way this
-            memory is best effort: the backend switch
-            ``AAF_DURESS_REFUSES_ALL_CHALLENGES`` is what makes the firewall
-            itself refuse every later challenge in the session.
+            (Redis, your database) to keep it across those. Either way the
+            Autessa firewall itself also refuses every later verification
+            step in the session after the duress word; this memory adds the
+            local refusal on top.
     """
 
     def __init__(

@@ -1,10 +1,12 @@
 # @autessa/langchain
 
+Part of [langchain-autessa](https://github.com/Autessa-Inc/langchain-autessa), the official Autessa integration for LangChain and LangGraph. Needs an Autessa API key: [get a free developer key](https://builder.autessa.com/get-api-key).
+
 Agents built on [LangChain.js](https://js.langchain.com) v1 and LangGraph.js can be steered by what they read and can leak what they know. For TypeScript teams building those agents, Autessa adds a firewall middleware that checks every prompt, tool, tool call, tool result and reply; a retriever over Autessa tables and Drive; messaging and approval tools; Agent Cards tools, so your agent can pay without seeing a card number; your deployed Autessa agents as Runnables and tools; a synthetic-data loader; and an evaluations grader and callback. Works with any model provider.
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
-Tested with `langchain` 1.3.0 to 1.6.7 and `@langchain/core` 1.3.4 to 1.5.0. The Python version is in [`../python`](../python).
+Tested with `langchain` 1.3.0 to 1.6.7 and `@langchain/core` 1.3.4 to 1.5.0. The Python version is in [`../python`](https://github.com/Autessa-Inc/langchain-autessa/tree/main/python).
 
 ## What the firewall middleware checks
 
@@ -173,13 +175,12 @@ autessaFirewallMiddleware({
   For the rest of that session no challenge is asked again (the request gets the same answer), and the tool the duress
   answer guarded never runs, even if the firewall now allows it. Nothing the model or the user sees mentions duress.
   If verify can't run, the run fails, or with `failOpen` the request stops: it never runs unverified.
-- **Turn on `AAF_DURESS_REFUSES_ALL_CHALLENGES` on the Autessa backend.** That switch is what makes "for the rest of
-  that session" hold across restarts, workers and server instances: with it on, the firewall itself refuses every
-  later challenge in the session (`BLOCK`, reason `DURESS`, safe reply "That isn't available right now."). Without it
-  the firewall treats the duress answer as verified, so a later check of the same tool can come back `FLAG` or `ALLOW`,
-  and only the middleware's own memory stops the tool. That memory is best effort: it lives in `store` (by default in
-  this middleware only), so a restart, another worker, or a middleware built per user or per conversation without a
-  shared `store` doesn't have it. Pass one backed by Redis or your database, for example `autessaFirewallMiddleware({ onChallenge, store: { get: (k) => redis.get(k), set: (k, v) => redis.set(k, v) } })`.
+- **Share the duress memory with a `store`.** "For the rest of that session" is kept in `store` (by default in
+  this middleware only). The firewall keeps the same rule on its side: every later step in the session that it would
+  have challenged comes back stopped, from any worker and after a restart. The store is a second layer that also
+  stops the guarded tool locally; a restart, another worker, or a middleware built per user or per conversation
+  without a shared `store` doesn't have it. Pass
+  one backed by Redis or your database, for example `autessaFirewallMiddleware({ onChallenge, store: { get: (k) => redis.get(k), set: (k, v) => redis.set(k, v) } })`.
 - Without `onChallenge`, nothing changes: the run ends with the challenge prompt.
 
 When a tool call is removed or the reply is replaced, the model's message keeps everything else: its other content blocks (reasoning, the tool calls that were allowed), `response_metadata`, `usage_metadata` and `additional_kwargs`. When the reply itself is stopped, its reasoning is dropped too, since it can hold the stopped text.
@@ -320,8 +321,8 @@ Calls to Autessa raise `AutessaError` subclasses from `@autessa/core` (`AuthErro
 
 ## Examples
 
-- [`examples/agent.ts`](examples/agent.ts): a Claude agent that answers from your Drive, with the firewall on every step.
-- [`examples/retriever.ts`](examples/retriever.ts): print the top passages for a query.
+- [`examples/agent.ts`](https://github.com/Autessa-Inc/langchain-autessa/blob/main/js/examples/agent.ts): a Claude agent that answers from your Drive, with the firewall on every step.
+- [`examples/retriever.ts`](https://github.com/Autessa-Inc/langchain-autessa/blob/main/js/examples/retriever.ts): print the top passages for a query.
 
 ## Developing
 
@@ -335,4 +336,4 @@ npm run check      # typecheck, tests, build
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/Autessa-Inc/langchain-autessa/blob/main/js/LICENSE).

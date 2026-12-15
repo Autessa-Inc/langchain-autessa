@@ -88,8 +88,8 @@ const MAX_GUARDED_TOOLS = 100;
  * challenge isn't asked again (the request gets `NOT_AVAILABLE`), and the tool the duress answer guarded never
  * runs, even when the firewall would now allow it. Kept in `store` under `autessa:duress:<sessionId>` as
  * `{"tools":[...]}`. The default store is in memory, in this middleware, and holds the most recent 1,000 sessions.
- * This memory is best effort; the backend switch `AAF_DURESS_REFUSES_ALL_CHALLENGES` is what makes the firewall
- * itself refuse later challenges in the session.
+ * This memory is a second layer: the Autessa firewall itself refuses every later verification step in the session
+ * after the duress word, wherever the next request comes from.
  */
 export class DuressSessions {
   constructor(private readonly store: SessionStore = new MemorySessionStore(1000)) {}

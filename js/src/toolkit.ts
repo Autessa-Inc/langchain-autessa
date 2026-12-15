@@ -19,7 +19,7 @@ export interface AutessaToolkitOptions {
   exclude?: readonly string[];
   /** Ties tool runs to a conversation, for firewall checks and history. With none, the one-off check of the definitions uses a fresh random id. */
   sessionId?: string;
-  /** Check the definitions with the firewall when loading (preview) and drop blocked tools. Default true. */
+  /** Check the definitions with the firewall when loading and drop blocked tools. Default true. */
   inspectDefinitions?: boolean;
   policyName?: string;
 }

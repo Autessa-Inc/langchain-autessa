@@ -139,7 +139,7 @@ describe('autessaFirewallMiddleware', () => {
     expect(JSON.stringify(model.calls[1]!.messages.map((m) => m.content))).not.toContain('shipped');
   });
 
-  it('strips tools with blocked definitions and checks each tool set once (preview)', async () => {
+  it('strips tools with blocked definitions and checks each tool set once', async () => {
     const events: VerdictEvent[] = [];
     const poisoned = tool(async () => 'notes', {
       name: 'read_notes',

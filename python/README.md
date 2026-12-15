@@ -1,5 +1,7 @@
 # langchain-autessa (Python)
 
+Part of [langchain-autessa](https://github.com/Autessa-Inc/langchain-autessa), the official Autessa integration for LangChain and LangGraph. Needs an Autessa API key: [get a free developer key](https://builder.autessa.com/get-api-key).
+
 Agents built on [LangChain](https://python.langchain.com) v1 and LangGraph can be steered by what they
 read and can leak what they know. For Python teams building those agents, Autessa adds a firewall
 middleware that checks every prompt, tool, tool call, tool result and reply; a retriever over Autessa
@@ -8,7 +10,7 @@ Autessa agents as Runnables and tools; a synthetic-data loader; and an evaluatio
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
-Tested with LangChain v1.4.9 (langchain-core 1.7.6, LangGraph 1.2.20). The JavaScript version is in [`../js`](../js).
+Tested with LangChain v1.4.9 (langchain-core 1.7.6, LangGraph 1.2.20). The JavaScript version is in [`../js`](https://github.com/Autessa-Inc/langchain-autessa/tree/main/js).
 
 ## What the firewall middleware checks
 
@@ -154,7 +156,7 @@ When a check returns `redacted_text` (the firewall masked personal data in it), 
 | `safe_reply` | "Sorry, I can't help with that request." | What the user sees when something is stopped, unless the policy sends its own `safe_reply` (that one wins). In monitor mode nothing is stopped or rewritten. |
 | `inspect_tool_definitions` | True | Check tool definitions and withhold blocked tools. A tool withheld this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is removed locally (reason `TOOL_WITHHELD`). |
 | `tool_server` | `langchain` | The name recorded as the tools' source, so a later change to a tool is caught. |
-| `checks` | all on | Turn single checks off: `{"user_input", "tool_calls", "tool_results", "final_response"}`. |
+| `checks` | all on | Turn single checks off with a dict, for example `{"tool_results": False}`. Keys: `user_input`, `tool_calls`, `tool_results`, `final_response`. |
 | `on_verdict` | none | Called with a `VerdictEvent(phase, session_id, verdict, tool_name, blocked_tools)` for every check. |
 | `fail_open` | False | When a check can't be done because Autessa can't be reached, times out (including a 408), fails on its side (5xx), is still too busy after the client's retries (429) or takes longer than `timeout`: False raises the error and the run fails; True carries on unchecked. A setup error is always raised, whatever this is set to: a missing, wrong or revoked key (`AuthError`), a key without permission (`PermissionDeniedError`), an account out of credit (`BudgetError`), or a request Autessa rejects (`ValidationError`, `NotFoundError`). |
 | `timeout` | the client's (30 s per request) | Seconds to wait for each check. Applies to the clients the middleware makes; async checks are also cut off after it with any client. Running out of time follows `fail_open`. |
@@ -184,13 +186,12 @@ AutessaFirewallMiddleware(on_challenge=lambda e: getpass.getpass(e.prompt + " ")
   `That isn't available right now.` as its result; a message isn't answered, and the run ends with the same text.
   For the rest of that session no challenge is asked again (the request gets the same answer), and the tool the duress
   answer guarded never runs, even if the firewall now allows it. Nothing the model or the user sees mentions duress.
-- **Turn on `AAF_DURESS_REFUSES_ALL_CHALLENGES` on the Autessa backend.** That switch is what makes "for the rest of
-  that session" hold across restarts, workers and server instances: with it on, the firewall itself refuses every
-  later challenge in the session (`BLOCK`, reason `DURESS`, safe reply "That isn't available right now."). Without it
-  the firewall treats the duress answer as verified, so a later check of the same tool can come back `FLAG` or `ALLOW`,
-  and only the middleware's own memory stops the tool. That memory is best effort: it lives in `store` (by default in
-  this middleware only), so a restart, another worker, or a middleware built per user or per conversation without a
-  shared `store` doesn't have it. Pass one backed by Redis or your database, for example `a small class whose `get` and `set` call your Redis client`.
+- **Share the duress memory with a `store`.** "For the rest of that session" is kept in `store` (by default in
+  this middleware only). The firewall keeps the same rule on its side: every later step in the session that it would
+  have challenged comes back stopped, from any worker and after a restart. The store is a second layer that also
+  stops the guarded tool locally; a restart, another worker, or a middleware built per user or per conversation
+  without a shared `store` doesn't have it. Pass
+  one backed by Redis or your database, for example a small class whose `get` and `set` call your Redis client.
 - Without `on_challenge`, nothing changes: the run ends with the challenge prompt.
 
 ### `AutessaRetriever`
@@ -354,7 +355,7 @@ Calls to Autessa raise `autessa.core.AutessaError` subclasses (`AuthError`, `Per
 
 ## Example
 
-[`examples/agent.py`](examples/agent.py): a Claude agent that answers from your Drive, with the firewall on every step.
+[`examples/agent.py`](https://github.com/Autessa-Inc/langchain-autessa/blob/main/python/examples/agent.py): a Claude agent that answers from your Drive, with the firewall on every step.
 
 ```bash
 export AUTESSA_DRIVE_ID="<drive id>"
@@ -391,4 +392,4 @@ Tests run a real `create_agent` loop with a scripted model and a fake firewall. 
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](https://github.com/Autessa-Inc/langchain-autessa/blob/main/python/LICENSE).
