@@ -8,23 +8,19 @@ from .cards import CARD_TOOL_NAMES, AutessaCardTools
 from .evals import AutessaGrader, AutessaGradingCallback, to_turns
 from .middleware import (
     DEFAULT_SAFE_REPLY,
-    NOT_AVAILABLE,
-    REMOVED_PLACEHOLDER,
     TOOL_WITHHELD_VERDICT,
     AutessaFirewallMiddleware,
     ChallengeEvent,
     VerdictEvent,
-    is_enforced_duress,
     redacted_text_of,
     tool_definitions_from,
 )
 from .retriever import AutessaRetriever
 from .session import MissingSessionError
-from .store import MemorySessionStore, SessionStore
 from .synth import AutessaSynthLoader
 from .toolkit import AutessaToolkit, agent_tool_to_langchain
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AutessaFirewallMiddleware",
@@ -32,12 +28,7 @@ __all__ = [
     "VerdictEvent",
     "TOOL_WITHHELD_VERDICT",
     "ChallengeEvent",
-    "SessionStore",
-    "MemorySessionStore",
     "DEFAULT_SAFE_REPLY",
-    "NOT_AVAILABLE",
-    "is_enforced_duress",
-    "REMOVED_PLACEHOLDER",
     "redacted_text_of",
     "tool_definitions_from",
     "AutessaRetriever",

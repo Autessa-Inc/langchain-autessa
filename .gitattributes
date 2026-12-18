@@ -1,0 +1,5 @@
+# The shared firewall cases are private: never part of an archive or a public copy.
+js/test/scenarios export-ignore
+js/test/scenarios.test.ts export-ignore
+python/tests/scenarios export-ignore
+python/tests/test_scenarios.py export-ignore

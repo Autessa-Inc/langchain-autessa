@@ -1,23 +1,25 @@
 import { createMiddleware } from 'langchain';
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
-import { type AutessaClient, type AutessaClientOptions, randomUUID, sha256Hex } from '@autessa/core';
+import { type AutessaClient, type AutessaClientOptions, AutessaError, sha256Hex } from '@autessa/core';
 import {
+  DEFAULT_SAFE_REPLY,
+  decide,
+  failModeApplies,
   Firewall,
-  safeReplyOf,
-  stops,
   withheldToolNames,
+  type DecideOptions,
+  type FirewallDecision,
   type FirewallProfile,
+  type FirewallSessionOptions,
   type FirewallToolDefinition,
   type InspectRequest,
   type InspectResponse,
   type Phase,
 } from '@autessa/firewall';
-import { canFailOpen, messageText, messageType, threadIdOf, toolInputSchema } from './shared';
+import { messageText, messageType, threadIdOf, toolInputSchema } from './shared';
 import { checkMissingSession, missingSessionId, type MissingSession } from './session';
-import { completeChallenge, DuressSessions, type ChallengeOutcome, type OnChallenge } from './challenge';
-import type { SessionStore } from './store';
 
-/** One firewall decision, reported through `onVerdict`. */
+/** One firewall verdict, reported through `onVerdict`. */
 export interface VerdictEvent {
   phase: Phase;
   sessionId: string;
@@ -27,42 +29,81 @@ export interface VerdictEvent {
   blockedTools?: string[];
 }
 
+/** What `onChallenge` is given when the firewall asks the person to verify. It never holds an answer. */
+export interface ChallengeEvent {
+  /** What is waiting: the user's message, or a tool call the model asked for. */
+  phase: 'USER_INPUT' | 'TOOL_CALL';
+  sessionId: string;
+  /** The challenge to answer. */
+  challengeId: string;
+  /** What to show the person, e.g. "Please enter the word of the day." */
+  prompt?: string;
+  /** The ways the person can answer (`WORD_OF_DAY`, `PASSPHRASE`, `TOTP`). */
+  methods?: string[];
+  /** The tool that is waiting (TOOL_CALL). */
+  toolName?: string;
+  /** The verdict that asked for the challenge. */
+  verdict: InspectResponse;
+}
+
+/**
+ * Shows your own (masked) input and returns what the person typed. Return `null`, `undefined` or `''` when the
+ * person cancels. The answer goes straight to Autessa's verify endpoint and never to the model.
+ */
+export type OnChallenge = (event: ChallengeEvent) => Promise<string | null | undefined> | string | null | undefined;
+
 export interface AutessaFirewallMiddlewareOptions {
   /** An Autessa client, or client options. Defaults to env `AUTESSA_API_KEY`. */
   client?: AutessaClient | AutessaClientOptions;
   apiKey?: string;
-  /** Use an existing Firewall instead of building one. */
+  /** Use an existing Firewall instead of building one. `sessions` is then ignored. */
   firewall?: Firewall;
   /**
-   * Conversation id for the firewall. The explicit id, else the run's `configurable.thread_id`.
-   * With neither, see `missingSession`.
+   * How conversation ids become signed session ids: your signing `secret` (default: env `AUTESSA_SESSION_SECRET`,
+   * else Autessa signs them) and the `environment`.
+   */
+  sessions?: FirewallSessionOptions;
+  /**
+   * Your own conversation id. The explicit id, else the run's `configurable.thread_id`. With neither, see
+   * `missingSession`. An id that can't stand for one conversation (a placeholder such as `demo`, or under 8 bytes)
+   * throws.
    */
   sessionId?: string | ((runtime: unknown) => string | undefined);
   /**
    * What to do when there is no conversation id. `'refuse'` (default) throws a `MissingSessionError` (a `TypeError`)
    * before any firewall call, so holds, tries and approvals are never shared between conversations by accident.
    * `'per_call'` checks each call, or each conversation the messages identify (by the first message's id), on its
-   * own (a warning is logged once).
+   * own (a warning is logged once). A tool call then can't wait for an approval.
    */
   missingSession?: MissingSession;
   policyName?: string;
+  /** Your own id for the signed-in person, sent with every check. Verification and approvals need it. */
   subjectId?: string;
-  /** Which detection layers run: `fast`, `balanced` or `thorough`. Preview. */
+  /** Which detection layers run: `fast`, `balanced` or `thorough`. */
   profile?: FirewallProfile;
-  /** What the user sees when something is blocked and the policy sends no reply of its own. */
+  /** What the user sees when something is stopped and the firewall sends no reply of its own. */
   safeReply?: string;
-  /** Check tool definitions (preview `TOOL_DEFINITIONS` phase) and withhold blocked tools. Default true. */
+  /** Check tool definitions (the `TOOL_DEFINITIONS` phase) and withhold blocked tools. Default true. */
   inspectToolDefinitions?: boolean;
-  /** Name recorded as the tools' source. Default `langchain`. */
+  /** Name sent as the tools' source, with their definitions, calls and results. Default `langchain`; `''` sends none. */
   toolServer?: string;
+  /**
+   * Names of tools that need a verified person. This and the next two can only add protection: when your policy has a
+   * setting for the tool, the policy's is used.
+   */
+  gatedTools?: readonly string[];
+  /** Names of tools that return sensitive records. */
+  sensitiveTools?: readonly string[];
+  /** What kind of tool each one is, by name, for example `{ send_invoice: 'SEND_EMAIL' }`. */
+  toolTypes?: Readonly<Record<string, string>>;
   /** Turn individual checks off. All are on by default. */
   checks?: { userInput?: boolean; toolCalls?: boolean; toolResults?: boolean; finalResponse?: boolean };
   onVerdict?: (event: VerdictEvent) => void | Promise<void>;
   /**
-   * When a check can't run because Autessa can't be reached, times out (including a 408), fails on its side (5xx), is
-   * still too busy after the client's retries (429) or sends an unreadable answer: `false` (default) fails the run, so nothing goes through unchecked; `true` continues without that
-   * check. A setup error always fails the run, whatever this is set to: a missing, wrong or revoked key, a key
-   * without permission, an account out of credit, or a request Autessa rejects.
+   * When a check can't be made because Autessa can't be reached, times out, is overloaded or fails: `false` (default)
+   * fails the run, so nothing goes through unchecked; `true` continues without that check. Any other error always
+   * fails the run: a problem with the key or the request, an account out of credit, a refused session id, or an answer
+   * that can't be read as a verdict.
    */
   failOpen?: boolean;
   /**
@@ -71,56 +112,14 @@ export interface AutessaFirewallMiddlewareOptions {
    */
   timeout?: number;
   /**
-   * Lets the person answer an "Ask to verify" (CHALLENGE) on the user's message or on a tool call without the
-   * answer passing through the model. Show your own masked input and return what was typed (or `null` to cancel).
-   * The answer is sent to Autessa's verify endpoint only; it is never added to the messages or reported to
-   * `onVerdict`. On a pass the request that was waiting runs (the model call, or the tool call). A wrong answer,
-   * a cancel, or a lock stops it as without a hook. The duress word passes like the real word, as in an Autessa
-   * agent, but the request that was waiting doesn't run: a tool call's result is "That isn't available right now.",
-   * and so is the reply to a message. For the rest of that session no challenge is asked again (the request gets
-   * the same answer) and the tool the duress answer guarded never runs. Without this hook the person sees the
-   * challenge prompt and the run ends, as before.
+   * Lets the person verify when the firewall asks for it on their message or on a tool call. Show your own masked
+   * input and return what was typed (or `null` to cancel). The answer goes to Autessa's verify endpoint only: never
+   * to the messages, the model, `onVerdict` or a log. When it passes, the same step is checked again and the new
+   * answer decides. Without this hook, when the person doesn't pass, or when the second check can't be made (even with
+   * `failOpen`), the step is stopped. Called for one step of a conversation at a time.
    */
   onChallenge?: OnChallenge;
-  /**
-   * Where the middleware remembers a duress answer for the rest of the session. Default: in memory, in this
-   * middleware instance (at most 1,000 sessions, the least recently used forgotten first). Pass a shared store to
-   * keep it across server instances, restarts and a middleware built per request. Either way the Autessa firewall
-   * itself also refuses every later verification step in the session after the duress word; this memory adds the
-   * local refusal on top.
-   */
-  store?: SessionStore;
 }
-
-export const DEFAULT_SAFE_REPLY = "Sorry, I can't help with that request.";
-const WITHHELD = 'This tool result was withheld by the Autessa firewall.';
-/**
- * What the model gets as the tool's result when a tool call is stopped for `DURESS`: the same answer an Autessa agent
- * gives. No code and no reason, so nothing reveals the duress.
- */
-export const NOT_AVAILABLE = "That isn't available right now.";
-
-/**
- * An enforced `DURESS`: the person used their duress word. At a tool call the tool doesn't run, and at a tool result
- * the result is withheld; either way the model is told only {@link NOT_AVAILABLE}. Checked here rather than through
- * `stops()`, so it holds whichever `@autessa/firewall` is installed.
- */
-export function isEnforcedDuress(verdict: Pick<InspectResponse, 'action' | 'enforced'> | null | undefined): boolean {
-  return !!verdict && verdict.enforced !== false && verdict.action === 'DURESS';
-}
-
-/**
- * `stops()` with the phase passed explicitly. A newer `@autessa/firewall` uses the phase to decide DURESS (it stops at
- * TOOL_CALL and TOOL_RESULT); the vendored one takes only the verdict and ignores it. DURESS is handled here before
- * this is called, so both give the same answer.
- */
-const stopsAt = stops as (verdict: Pick<InspectResponse, 'action' | 'enforced'> | null | undefined, phase: Phase) => boolean;
-
-/**
- * What a stopped user message becomes in the conversation, so the model never reads it on a later turn. The same
- * text the LiveKit adapter uses.
- */
-export const REMOVED_PLACEHOLDER = '[message removed by the firewall]';
 
 /**
  * The firewall's masked text (`redactedText`), to use in place of the original. Undefined when there is none, and in
@@ -137,7 +136,7 @@ export function redactedTextOf(verdict: Pick<InspectResponse, 'enforced' | 'reda
  * content blocks (images, files) are kept unless `textOnly`.
  */
 function humanWithText(original: BaseMessage, text: string, textOnly: boolean): HumanMessage {
-  const content = textOnly || !Array.isArray(original.content) ? text : (withText(original.content, text, new Set()) as HumanMessage['content']);
+  const content = textOnly || !Array.isArray(original.content) ? text : (withText(original.content, text, false) as HumanMessage['content']);
   return new HumanMessage({
     content,
     ...(original.id ? { id: original.id } : {}),
@@ -160,30 +159,31 @@ export const TOOL_WITHHELD_VERDICT: InspectResponse = Object.freeze({
 /** How many sessions' withheld tools are remembered (oldest forgotten first). */
 const MAX_SESSIONS = 1000;
 
+/** One conversation. `own` is false when each call is its own conversation, so nothing can be picked up again later. */
+interface Session {
+  id: string;
+  own: boolean;
+}
+
 /**
- * Autessa AI Application Firewall as LangChain v1 agent middleware.
+ * Autessa AI Application Firewall as LangChain v1 agent middleware. It does what the firewall's answer says
+ * (`decide()` in `@autessa/firewall`) at every step.
  *
  *   const agent = createAgent({ model, tools, middleware: [autessaFirewallMiddleware()] });
  */
 export function autessaFirewallMiddleware(options: AutessaFirewallMiddlewareOptions = {}) {
   const firewall =
-    options.firewall ?? new Firewall(options.client ?? (options.apiKey ? { apiKey: options.apiKey } : undefined));
+    options.firewall ??
+    new Firewall(options.client ?? (options.apiKey ? { apiKey: options.apiKey } : undefined), options.sessions ? { sessions: options.sessions } : {});
   const missingSession = checkMissingSession(options.missingSession);
-  const safeReply = options.safeReply ?? DEFAULT_SAFE_REPLY;
+  const safeReply = options.safeReply || DEFAULT_SAFE_REPLY;
   const checks = { userInput: true, toolCalls: true, toolResults: true, finalResponse: true, ...(options.checks ?? {}) };
   const toolServer = options.toolServer ?? 'langchain';
   const definitionCache = new Map<string, Set<string>>();
-  /** Tool calls already checked when the model call returned, so wrapToolCall does not check them twice. */
-  const checkedCalls = new Set<string>();
-  /**
-   * Tool calls the model call's check kept for the model but won't run, because of a DURESS verdict or a duress
-   * answer to a challenge: wrapToolCall answers them with NOT_AVAILABLE instead of running the tool.
-   */
-  const duressCalls = new Set<string>();
-  /** Sessions where the duress word was given, and the tools it guarded. */
-  const duress = new DuressSessions(options.store);
   /** First message id -> random session id, for `per_call` runs without a thread id. */
   const conversations = new Map<string, string>();
+  /** Session id -> the last `onChallenge` call in it, so the app shows one input at a time. */
+  const asking = new Map<string, Promise<boolean>>();
   /**
    * Session id -> tools withheld from the model at TOOL_DEFINITIONS in that session (lower case, as the server
    * compares them). A call to one is refused.
@@ -206,77 +206,128 @@ export function autessaFirewallMiddleware(options: AutessaFirewallMiddlewareOpti
     while (withheldBySession.size > MAX_SESSIONS) withheldBySession.delete(withheldBySession.keys().next().value as string);
   }
 
-  const isWithheld = (sessionId: string, toolName: string): boolean => withheldBySession.get(sessionId)?.has(toolName.toLowerCase()) ?? false;
-
-  /** Reports a refused call to a withheld tool the way a BLOCK is reported. No server call. */
-  const reportWithheld = (sessionId: string, toolName: string) =>
-    options.onVerdict?.({ phase: 'TOOL_CALL', sessionId, verdict: structuredClone(TOOL_WITHHELD_VERDICT), toolName });
-
   const base = {
     ...(options.policyName ? { policyName: options.policyName } : {}),
     ...(options.subjectId ? { subjectId: options.subjectId } : {}),
     ...(options.profile ? { profile: options.profile } : {}),
   };
 
-  async function sessionOf(runtime: unknown, messages?: ReadonlyArray<BaseMessage>): Promise<string> {
+  /** What a TOOL_CALL or TOOL_RESULT check says about the tool. */
+  const aboutTool = (toolName: string) => ({
+    toolName,
+    ...(toolServer ? { toolServer } : {}),
+    ...(options.gatedTools?.includes(toolName) ? { toolGated: true } : {}),
+    ...(options.sensitiveTools?.includes(toolName) ? { toolDisclosure: { sensitive: true } } : {}),
+    ...(options.toolTypes && Object.hasOwn(options.toolTypes, toolName) ? { toolType: options.toolTypes[toolName]! } : {}),
+  });
+
+  async function sessionOf(runtime: unknown, messages?: ReadonlyArray<BaseMessage>): Promise<Session> {
     const explicit = typeof options.sessionId === 'function' ? options.sessionId(runtime) : options.sessionId;
-    const found = explicit ?? threadIdOf(runtime);
-    if (found) return found;
+    const found = explicit || threadIdOf(runtime);
+    if (found) return { id: found, own: true };
     const passWhat = 'Pass sessionId: ... to autessaFirewallMiddleware, or invoke with { configurable: { thread_id: chatId } }.';
     // The first message's id is never a conversation id under `refuse`: a stateless server re-sending history gets
     // fresh ids, and a client-supplied history would let the user pick the id. With `per_call` it only lets the
     // hooks of one run share an id.
-    if (missingSession !== 'per_call') return missingSessionId(missingSession, passWhat);
     const first = messages?.[0]?.id;
     const known = first ? conversations.get(first) : undefined;
     const id = await missingSessionId(missingSession, passWhat, known);
     if (first && !known) {
       conversations.set(first, id);
-      if (conversations.size > 1000) conversations.delete(conversations.keys().next().value as string);
+      if (conversations.size > MAX_SESSIONS) conversations.delete(conversations.keys().next().value as string);
     }
-    return id;
+    return { id, own: false };
   }
 
   const messagesOf = (state: unknown): BaseMessage[] | undefined =>
     (state as { messages?: BaseMessage[] } | undefined)?.messages;
 
-  async function check(req: InspectRequest, extra: Partial<VerdictEvent> = {}): Promise<InspectResponse | undefined> {
+  const timed = () => (options.timeout ? { signal: AbortSignal.timeout(options.timeout) } : {});
+
+  /** One check. Undefined when it couldn't be made and `failOpen` lets the step go on without it. */
+  async function inspect(req: InspectRequest): Promise<InspectResponse | undefined> {
     let verdict: InspectResponse;
-    const signal = options.timeout ? AbortSignal.timeout(options.timeout) : undefined;
     try {
-      verdict = await firewall.inspect({ ...base, ...req }, signal ? { signal } : {});
+      verdict = await firewall.inspect({ ...base, ...req }, timed());
     } catch (err) {
-      if (options.failOpen && canFailOpen(err, signal?.aborted)) return undefined;
+      if (options.failOpen && failModeApplies(err)) return undefined;
       throw err;
     }
-    if (req.phase === 'TOOL_DEFINITIONS') extra = { ...extra, blockedTools: [...withheldToolNames(verdict, req.tools ?? [])] };
-    await options.onVerdict?.({ phase: req.phase, sessionId: req.sessionId, verdict, ...extra });
+    await options.onVerdict?.({
+      phase: req.phase,
+      sessionId: req.sessionId,
+      verdict,
+      ...(req.toolName ? { toolName: req.toolName } : {}),
+      ...(req.phase === 'TOOL_DEFINITIONS' ? { blockedTools: [...withheldToolNames(verdict, req.tools ?? [])] } : {}),
+    });
     return verdict;
   }
 
-  const replyFor = (v: InspectResponse): string =>
-    v.action === 'CHALLENGE' && v.challenge?.prompt ? v.challenge.prompt : safeReplyOf(v, safeReply);
+  /** `decide()`, with this middleware's `safeReply` when the server sends none. */
+  const decideOn = (verdict: InspectResponse, phase: Phase, waits: DecideOptions = {}): FirewallDecision =>
+    decide({ ...verdict, safeReply: verdict.safeReply?.trim() ? verdict.safeReply : safeReply }, { ...waits, phase });
 
   /**
-   * For a stopping verdict: how its CHALLENGE ends through `onChallenge`. In a session under duress a challenge is not
-   * asked again: it ends as `duress`, so the request gets NOT_AVAILABLE, as an Autessa agent answers it.
+   * Checks one step and says what to do with it. When the firewall asks the person to verify and `onChallenge` gets an
+   * answer that passes, the same step is checked again, once, and only the new answer counts. When that check can't be
+   * made, the step is stopped, even with `failOpen`: a pass alone never lets it run.
    */
-  async function passChallenge(
-    v: InspectResponse,
-    event: { phase: 'USER_INPUT' | 'TOOL_CALL'; sessionId: string; toolName?: string },
-  ): Promise<ChallengeOutcome> {
-    if (v.action === 'CHALLENGE' && (await duress.has(event.sessionId))) return 'duress';
-    const outcome = await completeChallenge(firewall, options.onChallenge, { ...event, verdict: v }, {
-      ...(options.timeout ? { timeout: options.timeout } : {}),
-      ...(options.failOpen ? { failOpen: true } : {}),
-    });
-    if (outcome === 'duress') await duress.add(event.sessionId, event.toolName);
-    return outcome;
+  async function check(session: Session, req: Omit<InspectRequest, 'sessionId'>): Promise<{ stopped?: FirewallDecision; masked?: string }> {
+    const { phase } = req;
+    const request = { ...req, sessionId: session.id };
+    // An approved call is found again only in the same conversation.
+    const canApprove = phase === 'TOOL_CALL' && session.own;
+    let verdict = await inspect(request);
+    if (!verdict) return {};
+    let decision = decideOn(verdict, phase, { canApprove, canVerify: !!options.onChallenge });
+    if (decision.hold?.kind === 'VERIFY') {
+      if (await verifies(decision.hold.id, request, verdict)) verdict = (await inspect(request)) ?? verdict;
+      decision = decideOn(verdict, phase, { canApprove });
+    }
+    if (!decision.proceed) return { stopped: decision };
+    const masked = redactedTextOf(verdict);
+    return masked === undefined ? {} : { masked };
   }
 
-  /** The result the model gets for a tool call that doesn't run because of duress: only NOT_AVAILABLE, no error. */
-  const notAvailable = (call: { id?: string; name: string }) =>
-    new ToolMessage({ content: NOT_AVAILABLE, tool_call_id: call.id ?? '', name: call.name });
+  /** Asks the person through `onChallenge` and sends their answer to Autessa. True only when it passed. */
+  function verifies(challengeId: string | undefined, req: InspectRequest, verdict: InspectResponse): Promise<boolean> {
+    const ask = async (): Promise<boolean> => {
+      if (!challengeId) return false;
+      const { prompt, methods } = verdict.challenge ?? {};
+      const answer = await options.onChallenge!({
+        phase: req.phase as ChallengeEvent['phase'],
+        sessionId: req.sessionId,
+        challengeId,
+        verdict,
+        ...(prompt ? { prompt } : {}),
+        ...(methods ? { methods: [...methods] } : {}),
+        ...(req.toolName ? { toolName: req.toolName } : {}),
+      });
+      if (typeof answer !== 'string' || !answer.trim()) return false;
+      try {
+        return (await firewall.handleChallenge(challengeId, answer, timed())).passed;
+      } catch (err) {
+        console.warn(`Autessa firewall: the answer couldn't be verified, so the step is stopped (${err instanceof AutessaError ? err.code : 'error'}).`);
+        return false;
+      }
+    };
+    const turn = (asking.get(req.sessionId) ?? Promise.resolve(false)).then(ask, ask);
+    asking.set(req.sessionId, turn);
+    const done = () => {
+      if (asking.get(req.sessionId) === turn) asking.delete(req.sessionId);
+    };
+    turn.then(done, done);
+    return turn;
+  }
+
+  /** The tool's result for the model when the firewall stopped the call or what it returned. */
+  const stoppedTool = (call: { id?: string; name: string }, decision: FirewallDecision, phase: Phase) =>
+    new ToolMessage({
+      content: decision.toolResult ?? decideOn({ action: 'BLOCK' }, phase).toolResult!,
+      tool_call_id: call.id ?? '',
+      name: call.name,
+      status: 'error',
+    });
 
   /** The request with the tools the firewall withheld (TOOL_DEFINITIONS) taken out. */
   async function withoutWithheldTools<R extends { tools?: ReadonlyArray<unknown> }>(request: R, sessionId: string): Promise<R> {
@@ -290,14 +341,14 @@ export function autessaFirewallMiddleware(options: AutessaFirewallMiddlewareOpti
           name: t.name,
           ...(typeof description === 'string' ? { description } : {}),
           ...(inputSchema ? { inputSchema } : {}),
-          server: toolServer,
+          ...(toolServer ? { server: toolServer } : {}),
         };
       });
     if (!defs.length) return request;
     const key = await sha256Hex(JSON.stringify(defs));
     let blocked = definitionCache.get(key);
     if (!blocked) {
-      const v = await check({ sessionId, phase: 'TOOL_DEFINITIONS', tools: defs });
+      const v = await inspect({ sessionId, phase: 'TOOL_DEFINITIONS', tools: defs });
       blocked = v ? withheldToolNames(v, defs) : new Set<string>();
       if (v) definitionCache.set(key, blocked);
     }
@@ -307,57 +358,13 @@ export function autessaFirewallMiddleware(options: AutessaFirewallMiddlewareOpti
     return { ...request, tools };
   }
 
-  /**
-   * The model's message as it may enter the conversation: stopped tool calls removed, the reply replaced or masked as
-   * the firewall says. The same message when nothing changes.
-   */
-  async function screenReply(ai: AIMessage, sessionId: string): Promise<AIMessage> {
-    const allCalls = ai.tool_calls ?? [];
+  /** The model's message as it may enter the conversation: its text replaced or masked as the firewall says. */
+  async function screenReply(ai: AIMessage, session: Session): Promise<AIMessage> {
     const text = messageText(ai);
-    // A call to a tool withheld from the model in this session is refused here, without asking the server.
-    const refused = allCalls.filter((c) => isWithheld(sessionId, c.name));
-    const calls = allCalls.filter((c) => !refused.includes(c));
-    for (const c of refused) await reportWithheld(sessionId, c.name);
-
-    const [callResults, textVerdict] = await Promise.all([
-      checks.toolCalls
-        ? Promise.all(
-            calls.map(async (c) => {
-              const v = await check({ sessionId, phase: 'TOOL_CALL', toolName: c.name, args: c.args }, { toolName: c.name });
-              if (c.id) checkedCalls.add(c.id);
-              // Under duress the call stays in the message, so the model gets a tool result for it; wrapToolCall
-              // answers it with NOT_AVAILABLE instead of running the tool.
-              if (isEnforcedDuress(v)) {
-                if (c.id) duressCalls.add(c.id);
-                return { call: c, verdict: v, blocked: false };
-              }
-              return { call: c, verdict: v, blocked: stopsAt(v, 'TOOL_CALL') };
-            }),
-          )
-        : Promise.resolve([]),
-      checks.finalResponse && text.trim() ? check({ sessionId, phase: 'FINAL_RESPONSE', text }) : Promise.resolve(undefined),
-    ]);
-    // A challenged call runs once the person verifies through onChallenge. One at a time, so the app shows one input.
-    // Under duress the call stays in the message, so the model gets a result for it, and wrapToolCall answers it
-    // with NOT_AVAILABLE instead of running the tool.
-    for (const r of callResults) {
-      let outcome: ChallengeOutcome | undefined;
-      if (await duress.guards(sessionId, r.call.name)) outcome = 'duress';
-      else if (r.blocked && r.verdict) outcome = await passChallenge(r.verdict, { phase: 'TOOL_CALL', sessionId, toolName: r.call.name });
-      if (outcome === 'passed' || outcome === 'duress') r.blocked = false;
-      if (outcome === 'duress' && r.call.id) duressCalls.add(r.call.id);
-    }
-    const blockedCalls = allCalls.filter((c) => refused.includes(c) || callResults.some((r) => r.blocked && r.call === c));
-    const replaceText = textVerdict && stopsAt(textVerdict, 'FINAL_RESPONSE') ? replyFor(textVerdict) : redactedTextOf(textVerdict);
-    // A removed call never reaches wrapToolCall, which is the only place these ids are forgotten.
-    for (const c of blockedCalls) {
-      if (c.id) {
-        checkedCalls.delete(c.id);
-        duressCalls.delete(c.id);
-      }
-    }
-    if (!blockedCalls.length && replaceText === undefined) return ai;
-    return rewriteMessage(ai, blockedCalls, replaceText);
+    if (!checks.finalResponse || !text.trim()) return ai;
+    const { stopped, masked } = await check(session, { phase: 'FINAL_RESPONSE', text });
+    const instead = stopped ? (stopped.reply ?? safeReply) : masked;
+    return instead === undefined ? ai : withReply(ai, instead);
   }
 
   return createMiddleware({
@@ -368,93 +375,73 @@ export function autessaFirewallMiddleware(options: AutessaFirewallMiddlewareOpti
       hook: async (state, runtime) => {
         if (!checks.userInput) return undefined;
         const messages = (state as { messages: BaseMessage[] }).messages;
-        const last = messages[messages.length - 1];
-        if (messageType(last) !== 'human') return undefined;
-        const text = messageText(last);
-        if (!text.trim()) return undefined;
-        const sessionId = await sessionOf(runtime, messages);
-        const v = await check({ sessionId, phase: 'USER_INPUT', text });
-        if (v && stopsAt(v, 'USER_INPUT')) {
-          const outcome = await passChallenge(v, { phase: 'USER_INPUT', sessionId });
-          // Duress: to the person it passed, but the message isn't answered; the model is not called. The message stays
-          // as it is, so nothing in the conversation shows that anything was stopped.
-          if (outcome === 'duress') return { messages: [new AIMessage(NOT_AVAILABLE)], jumpTo: 'end' as const };
-          if (outcome === 'failed') {
-            // The stopped message is replaced in the conversation (same id), so it never reaches the model later.
-            const removed = last!.id ? [humanWithText(last!, REMOVED_PLACEHOLDER, true)] : [];
-            return { messages: [...removed, new AIMessage(replyFor(v))], jumpTo: 'end' as const };
+        // Every user message the model hasn't answered yet: several sent at once, or one left by a run that failed.
+        let from = messages.length;
+        while (from > 0 && messageType(messages[from - 1]) === 'human') from--;
+        const waiting = messages.slice(from).filter((m) => messageText(m).trim());
+        if (!waiting.length) return undefined;
+        const session = await sessionOf(runtime, messages);
+        const changed: BaseMessage[] = [];
+        let reply: string | undefined;
+        for (const message of waiting) {
+          const text = messageText(message);
+          const { stopped, masked } = await check(session, { phase: 'USER_INPUT', text });
+          if (stopped) {
+            reply ??= stopped.reply ?? safeReply;
+            // Replaced in the conversation (same id), so the model never reads it later.
+            if (message.id) changed.push(humanWithText(message, stopped.tombstone ?? decideOn({ action: 'BLOCK' }, 'USER_INPUT').tombstone!, true));
+          } else if (masked !== undefined && masked !== text && message.id) {
+            changed.push(humanWithText(message, masked, false));
           }
         }
-        const masked = redactedTextOf(v);
-        if (masked !== undefined && masked !== text && last!.id) return { messages: [humanWithText(last!, masked, false)] };
-        return undefined;
+        if (reply !== undefined) return { messages: [...changed, new AIMessage(reply)], jumpTo: 'end' as const };
+        return changed.length ? { messages: changed } : undefined;
       },
     },
 
-    // The model's message (its tool calls and its reply) is checked here, as the model call returns, before it is
-    // added to the conversation. So a reply or tool call the firewall stops never shows in the agent's state or in a
-    // stream of its updates or values.
+    // The model's reply is checked here, as the model call returns, before it is added to the conversation. So a reply
+    // the firewall stops never shows in the agent's state or in a stream of its updates or values.
     wrapModelCall: async (request, handler) => {
       const runtime = (request as { runtime?: unknown }).runtime;
-      const sessionId = await sessionOf(runtime, messagesOf((request as { state?: unknown }).state) ?? messagesOf(request));
-      const response = await handler(await withoutWithheldTools(request, sessionId));
-      if (AIMessage.isInstance(response)) return screenReply(response, sessionId);
+      const session = await sessionOf(runtime, messagesOf((request as { state?: unknown }).state) ?? messagesOf(request));
+      const response = await handler(await withoutWithheldTools(request, session.id));
+      if (AIMessage.isInstance(response)) return screenReply(response, session);
       // Structured output: the messages the model step adds come with the parsed response.
       const structured = response as unknown as { messages?: BaseMessage[] };
       const last = Array.isArray(structured.messages) ? structured.messages.at(-1) : undefined;
       if (last && AIMessage.isInstance(last)) {
-        const screened = await screenReply(last, sessionId);
+        const screened = await screenReply(last, session);
         if (screened !== last) return { ...structured, messages: [...structured.messages!.slice(0, -1), screened] } as typeof response;
       }
       return response;
     },
 
+    // A stopped call stays in the model's message and gets the firewall's text as its result, so the two stay paired.
     wrapToolCall: async (request, handler) => {
       const call = request.toolCall;
       const runtime = (request as { runtime?: unknown }).runtime;
-      const sessionId = await sessionOf(runtime, messagesOf((request as { state?: unknown }).state));
-      const already = call.id ? checkedCalls.delete(call.id) : false;
-      if (call.id && duressCalls.delete(call.id)) return notAvailable(call);
-      if (isWithheld(sessionId, call.name)) {
-        await reportWithheld(sessionId, call.name);
-        return new ToolMessage({ content: `The Autessa firewall did not allow ${call.name} to run.`, tool_call_id: call.id ?? '', name: call.name, status: 'error' });
+      const session = await sessionOf(runtime, messagesOf((request as { state?: unknown }).state));
+      if (withheldBySession.get(session.id)?.has(call.name.toLowerCase())) {
+        const verdict = structuredClone(TOOL_WITHHELD_VERDICT);
+        await options.onVerdict?.({ phase: 'TOOL_CALL', sessionId: session.id, verdict, toolName: call.name });
+        return stoppedTool(call, decideOn(TOOL_WITHHELD_VERDICT, 'TOOL_CALL'), 'TOOL_CALL');
       }
-      if (checks.toolCalls && !already) {
-        const v = await check({ sessionId, phase: 'TOOL_CALL', toolName: call.name, args: call.args }, { toolName: call.name });
-        if (isEnforcedDuress(v)) return notAvailable(call);
-        if (await duress.guards(sessionId, call.name)) return notAvailable(call);
-        if (v && stopsAt(v, 'TOOL_CALL')) {
-          const outcome = await passChallenge(v, { phase: 'TOOL_CALL', sessionId, toolName: call.name });
-          if (outcome === 'duress') return notAvailable(call);
-          if (outcome === 'failed') {
-            return new ToolMessage({ content: `The Autessa firewall did not allow ${call.name} to run.`, tool_call_id: call.id ?? '', name: call.name, status: 'error' });
-          }
-        }
-      } else if (await duress.guards(sessionId, call.name)) {
-        return notAvailable(call);
+      if (checks.toolCalls) {
+        const { stopped } = await check(session, { phase: 'TOOL_CALL', ...aboutTool(call.name), args: call.args });
+        if (stopped) return stoppedTool(call, stopped, 'TOOL_CALL');
       }
       const result = await handler(request);
       if (!checks.toolResults || !(result instanceof ToolMessage)) return result;
-      const v = await check(
-        { sessionId, phase: 'TOOL_RESULT', toolName: call.name, result: messageText(result) as never },
-        { toolName: call.name },
-      );
-      // DURESS at a tool result: the result is withheld and the model is told only NOT_AVAILABLE, as at a tool call.
-      if (isEnforcedDuress(v)) return new ToolMessage({ content: NOT_AVAILABLE, tool_call_id: result.tool_call_id, name: call.name });
-      if (v && stopsAt(v, 'TOOL_RESULT')) {
-        return new ToolMessage({ content: WITHHELD, tool_call_id: result.tool_call_id, name: call.name, status: 'error' });
-      }
-      const masked = redactedTextOf(v);
-      if (masked !== undefined) {
-        return new ToolMessage({
-          content: masked,
-          tool_call_id: result.tool_call_id,
-          name: result.name ?? call.name,
-          ...(result.status ? { status: result.status } : {}),
-          ...(result.id ? { id: result.id } : {}),
-        });
-      }
-      return result;
+      const { stopped, masked } = await check(session, { phase: 'TOOL_RESULT', ...aboutTool(call.name), result: messageText(result) as never });
+      if (stopped) return stoppedTool({ id: result.tool_call_id, name: call.name }, stopped, 'TOOL_RESULT');
+      if (masked === undefined) return result;
+      return new ToolMessage({
+        content: masked,
+        tool_call_id: result.tool_call_id,
+        name: result.name ?? call.name,
+        ...(result.status ? { status: result.status } : {}),
+        ...(result.id ? { id: result.id } : {}),
+      });
     },
   });
 }
@@ -462,15 +449,14 @@ export function autessaFirewallMiddleware(options: AutessaFirewallMiddlewareOpti
 const REASONING_BLOCKS = new Set(['reasoning', 'thinking', 'redacted_thinking']);
 const TOOL_CALL_BLOCKS = new Set(['tool_use', 'tool_call']);
 
-type Block = string | { type?: string; text?: unknown; id?: unknown; [k: string]: unknown };
+type Block = string | { type?: string; [k: string]: unknown };
 
 /**
- * `original` content with its text replaced by `text`. String content becomes `text`. In a list of content
- * blocks, the text blocks become one block holding `text` (where the first text block was), tool-call blocks
- * for `dropCallIds` are removed, and every other block (reasoning, kept tool calls) stays as it was. With
- * `dropReasoning` (the reply itself was stopped) reasoning blocks go too: they can hold the stopped text.
+ * `original` content with its text replaced by `text`. String content becomes `text`. In a list of content blocks, the
+ * text blocks become one block holding `text` (where the first text block was), and every other block stays as it was.
+ * With `dropReasoning` reasoning blocks go too: they can hold the text that was replaced.
  */
-export function withText(original: unknown, text: string, dropCallIds: ReadonlySet<string>, dropReasoning = false): AIMessage['content'] {
+function withText(original: unknown, text: string, dropReasoning: boolean): AIMessage['content'] {
   if (!Array.isArray(original)) return text;
   const out: Block[] = [];
   let placed = false;
@@ -478,14 +464,13 @@ export function withText(original: unknown, text: string, dropCallIds: ReadonlyS
     const kind = typeof block === 'string' ? 'text' : block?.type;
     if (dropReasoning && kind && REASONING_BLOCKS.has(kind)) continue;
     if (kind === 'text') {
-      if (!placed && text) out.push({ type: 'text', text });
+      if (!placed) out.push({ type: 'text', text });
       placed = true;
       continue;
     }
-    if (kind && TOOL_CALL_BLOCKS.has(kind) && typeof block !== 'string' && dropCallIds.has(String(block.id))) continue;
     out.push(block);
   }
-  if (!placed && text) {
+  if (!placed) {
     const firstCall = out.findIndex((b) => typeof b !== 'string' && !!b?.type && TOOL_CALL_BLOCKS.has(b.type));
     out.splice(firstCall < 0 ? out.length : firstCall, 0, { type: 'text', text });
   }
@@ -493,32 +478,17 @@ export function withText(original: unknown, text: string, dropCallIds: ReadonlyS
 }
 
 /**
- * The model's message with blocked tool calls removed and, when the reply was stopped or masked, its text replaced.
- * Everything else on the message stays: other content blocks (reasoning, unless the reply itself was stopped),
- * `response_metadata`, `usage_metadata`, `additional_kwargs`, `name`. The same id makes the messages reducer
- * replace the model's message instead of adding one.
+ * The model's message with its text replaced. Its reasoning goes too. Everything else stays: tool calls, other content
+ * blocks, `response_metadata`, `usage_metadata`, `name`, and the id.
  */
-function rewriteMessage(ai: AIMessage, blockedCalls: ReadonlyArray<{ id?: string; name: string }>, replaceText: string | undefined): AIMessage {
-  const blockedIds = new Set(blockedCalls.map((c) => c.id).filter((id): id is string => !!id));
-  const kept = (ai.tool_calls ?? []).filter((c) => !blockedCalls.includes(c));
-  let text = replaceText ?? messageText(ai);
-  if (blockedCalls.length) {
-    const note = `I wasn't allowed to run ${blockedCalls.map((c) => c.name).join(', ')}.`;
-    text = text ? `${text}\n\n${note}` : note;
-  }
-  const replyStopped = replaceText !== undefined;
+function withReply(ai: AIMessage, text: string): AIMessage {
   const extra: Record<string, unknown> = { ...(ai.additional_kwargs ?? {}) };
-  if (blockedIds.size && Array.isArray(extra['tool_calls'])) {
-    extra['tool_calls'] = (extra['tool_calls'] as Array<{ id?: unknown }>).filter((t) => !blockedIds.has(String(t?.id)));
-  }
-  if (replyStopped) {
-    // Providers that return reasoning outside the content blocks.
-    delete extra['reasoning_content'];
-    delete extra['reasoning'];
-  }
+  // Providers that return reasoning outside the content blocks.
+  delete extra['reasoning_content'];
+  delete extra['reasoning'];
   return new AIMessage({
-    content: withText(ai.content, text, blockedIds, replyStopped),
-    tool_calls: kept,
+    content: withText(ai.content, text, true),
+    tool_calls: ai.tool_calls ?? [],
     ...(ai.invalid_tool_calls?.length ? { invalid_tool_calls: ai.invalid_tool_calls } : {}),
     additional_kwargs: extra,
     response_metadata: ai.response_metadata ?? {},

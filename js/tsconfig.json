@@ -11,7 +11,8 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "noEmit": true
+    "noEmit": true,
+    "paths": { "@autessa/langchain": ["./src/index.ts"] }
   },
   "include": ["src", "test", "examples"]
 }

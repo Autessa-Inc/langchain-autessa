@@ -73,13 +73,16 @@ def _clients():
 @respx.mock
 def test_toolkit_loads_filters_checks_and_runs():
     respx.get(f"{BASE}/clients/agent-tools").mock(return_value=httpx.Response(200, json=TOOLS))
+    respx.post(f"{BASE}/clients/aaf/session/start").mock(
+        return_value=httpx.Response(200, json={"sessionId": "aafs1.test.signed.1.sig", "expiresAt": "2099-01-01T00:00:00Z"})
+    )
     inspect = respx.post(f"{BASE}/clients/aaf/inspect").mock(
         return_value=httpx.Response(200, json={"action": "BLOCK", "findings": [{"code": "TOOL_POISONING", "toolName": "wire_money"}]})
     )
     invoke = respx.post(f"{BASE}/clients/agent-tools/drive_search/invoke").mock(
         return_value=httpx.Response(200, json={"output": {"results": [{"path": "/a.pdf"}]}, "isError": False})
     )
-    toolkit = AutessaToolkit.from_api(exclude=["send_sms"], session_id="conv-1", policy_name="tools", **_clients())
+    toolkit = AutessaToolkit.from_api(exclude=["send_sms"], session_id="chat-conv-1", policy_name="tools", **_clients())
     tools = toolkit.get_tools()
     assert [t.name for t in tools] == ["drive_search"]  # send_sms excluded, wire_money withheld by the firewall
     body = json.loads(inspect.calls.last.request.content)
@@ -87,7 +90,7 @@ def test_toolkit_loads_filters_checks_and_runs():
     assert {d["name"] for d in body["tools"]} == {"drive_search", "wire_money"}
     out = tools[0].invoke({"query": "refunds"})
     assert json.loads(out) == {"results": [{"path": "/a.pdf"}]}
-    assert json.loads(invoke.calls.last.request.content) == {"input": {"query": "refunds"}, "sessionId": "conv-1"}
+    assert json.loads(invoke.calls.last.request.content) == {"input": {"query": "refunds"}, "sessionId": "chat-conv-1"}
     assert tools[0].args == {"query": {"type": "string"}}
 
 

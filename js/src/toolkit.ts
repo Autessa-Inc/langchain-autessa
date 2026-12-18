@@ -17,11 +17,13 @@ export interface AutessaToolkitOptions {
   include?: ReadonlyArray<'builtin' | 'tenant'>;
   only?: readonly string[];
   exclude?: readonly string[];
-  /** Ties tool runs to a conversation, for firewall checks and history. With none, the one-off check of the definitions uses a fresh random id. */
+  /** Ties tool runs to a conversation. */
   sessionId?: string;
-  /** Check the definitions with the firewall when loading and drop blocked tools. Default true. */
+  /** Check the definitions with the firewall when loading, under a fresh conversation id, and drop withheld tools. Default true. */
   inspectDefinitions?: boolean;
   policyName?: string;
+  /** The Firewall that makes that check. Default: one built from `client`. */
+  firewall?: Firewall;
 }
 
 /**
@@ -78,7 +80,7 @@ export class AutessaToolkit extends BaseToolkit {
     if (options.exclude) list = list.filter((t) => !options.exclude!.includes(t.name));
     if (options.inspectDefinitions !== false && list.length) {
       const defs = list.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, server: 'autessa' }));
-      const verdict = await new Firewall(client).checkToolDefinitions(options.sessionId ?? (await randomUUID()), defs, {
+      const verdict = await (options.firewall ?? new Firewall(client)).checkToolDefinitions(await randomUUID(), defs, {
         ...(options.policyName ? { policyName: options.policyName } : {}),
       });
       const blocked = withheldToolNames(verdict, defs);

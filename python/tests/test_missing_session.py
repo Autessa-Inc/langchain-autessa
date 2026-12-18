@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -148,6 +149,19 @@ def test_concurrent_conversations_never_share_an_id():
     assert len(ids) == 8 and len(set(ids)) == 8
 
 
+def test_per_call_never_waits_for_an_approval():
+    """The call could not be found again."""
+    fw = FakeFirewall()
+    fw.inspect = lambda session_id, phase, **f: InspectResult.model_validate({"action": "REQUIRE_APPROVAL", "eventId": "evt_1"})  # type: ignore[method-assign]
+    call = SimpleNamespace(tool_call={"id": "c1", "name": "refund", "args": {}}, runtime=None, state=state())
+
+    def told(**options):
+        return AutessaFirewallMiddleware(firewall=fw, **options).wrap_tool_call(call, lambda request: pytest.fail("ran")).content
+
+    assert told(missing_session="per_call") == "This can't be done."
+    assert told(session_id="chat-conv-1") == "This is waiting for approval. Try the same call again once it's approved."
+
+
 def test_bad_option_value_is_rejected():
     with pytest.raises(ValueError, match="missing_session"):
         AutessaFirewallMiddleware(firewall=FakeFirewall(), missing_session="share")  # type: ignore[arg-type]
@@ -196,7 +210,8 @@ def test_agent_per_call_starts_a_new_conversation_each_time(caplog):
     with caplog.at_level(logging.WARNING, logger="langchain_autessa"):
         agent.invoke("one")
         agent.invoke("two")
-    ids = [json.loads(c.request.content)["externalId"] for c in create.calls]
+    sent = [c.request for c in respx.calls if c.request.url.path.endswith("/execute")]
+    ids = [json.loads(r.content)["environmentVariables"]["externalId"] for r in sent]
     assert create.call_count == 2 and ids[0] != ids[1]
     assert len(warnings_in(caplog)) == 1
 
@@ -232,15 +247,9 @@ class _Guard:
         return InspectResult.model_validate({"action": "ALLOW"})
 
 
-def test_toolkit_without_session_id_checks_definitions_under_a_fresh_id():
+def test_toolkit_checks_definitions_under_a_fresh_id_whatever_session_the_tools_run_in():
     guard = _Guard()
     for _ in range(2):
-        AutessaToolkit.from_api(agent_tools=_Tools(), async_agent_tools=None, firewall=guard)  # type: ignore[arg-type]
+        AutessaToolkit.from_api(agent_tools=_Tools(), async_agent_tools=None, firewall=guard, session_id="chat-conv-9")  # type: ignore[arg-type]
     assert len(guard.sessions) == 2 and guard.sessions[0] != guard.sessions[1]
-    assert all(guard.sessions)
-
-
-def test_toolkit_uses_the_given_session_id():
-    guard = _Guard()
-    AutessaToolkit.from_api(agent_tools=_Tools(), async_agent_tools=None, firewall=guard, session_id="conv-9")  # type: ignore[arg-type]
-    assert guard.sessions == ["conv-9"]
+    assert all(guard.sessions) and "chat-conv-9" not in guard.sessions

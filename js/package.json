@@ -1,6 +1,6 @@
 {
   "name": "@autessa/langchain",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Autessa for LangChain.js and LangGraph.js: firewall middleware, AutessaDB and Drive retriever, Autessa agent tools, Agent Cards tools, your deployed agents, synthetic data and evaluations.",
   "license": "Apache-2.0",
   "author": "Autessa, Inc.",
@@ -55,13 +55,13 @@
     "check": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "@autessa/agents": "^0.1.0",
-    "@autessa/cards": "^0.1.0",
-    "@autessa/core": "^0.1.0",
-    "@autessa/evals": "^0.1.0",
-    "@autessa/firewall": "^0.1.0",
-    "@autessa/rag": "^0.1.0",
-    "@autessa/synth": "^0.1.0",
+    "@autessa/agents": "^0.2.1",
+    "@autessa/cards": "^0.2.1",
+    "@autessa/core": "^0.2.1",
+    "@autessa/evals": "^0.2.1",
+    "@autessa/firewall": "^0.2.1",
+    "@autessa/rag": "^0.2.1",
+    "@autessa/synth": "^0.2.1",
     "zod": "^3.25.76 || ^4"
   },
   "peerDependencies": {
@@ -78,6 +78,7 @@
     "langchain": "^1.6.7",
     "tsup": "^8.5.1",
     "typescript": "~5.9.3",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "yaml": "^2.8.1"
   }
 }

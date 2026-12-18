@@ -1,6 +1,6 @@
 # Copyright 2026 Autessa, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Autessa agent tools (search, Drive, SMS, email, approvals and your own tools) for LangChain. **Preview.**"""
+"""Autessa agent tools (search, Drive, SMS, email, approvals and your own tools) for LangChain."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def agent_tool_to_langchain(
 
 
 class AutessaToolkit(BaseToolkit):
-    """Your Autessa agent tools, as LangChain tools. **Preview.**
+    """Your Autessa agent tools, as LangChain tools.
 
     Example::
 
@@ -113,10 +113,10 @@ class AutessaToolkit(BaseToolkit):
         Args:
             include: ``builtin`` feature tools, your company's ``tenant`` tools, or both.
             only / exclude: Pick tools by name.
-            session_id: Ties tool runs to a conversation. With none, the one-off
-                check of the definitions uses a fresh random id.
+            session_id: Ties tool runs to a conversation.
             inspect_definitions: Check the definitions with the firewall
-                (TOOL_DEFINITIONS, preview) and drop the ones it withholds.
+                (TOOL_DEFINITIONS, preview), under a fresh conversation id, and
+                drop the ones it withholds.
         """
         sync_tools = agent_tools or AgentTools(api_key)
         found = sync_tools.list(include=include)
@@ -129,9 +129,8 @@ class AutessaToolkit(BaseToolkit):
                 {"name": t.name, "description": t.description or "", "inputSchema": dict(t.input_schema or {}), "server": "autessa"}
                 for t in found
             ]
-            definitions_session = session_id or str(uuid.uuid4())
             fw = firewall or Firewall(client=sync_tools.client)
-            verdict = fw.check_tool_definitions(definitions_session, defs, policy_name=policy_name)
+            verdict = fw.check_tool_definitions(str(uuid.uuid4()), defs, policy_name=policy_name)
             withheld = withheld_tool_names(verdict, defs)
             found = [t for t in found if t.name not in withheld]
         async_tools = async_agent_tools

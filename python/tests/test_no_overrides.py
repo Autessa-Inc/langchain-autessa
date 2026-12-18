@@ -1,6 +1,6 @@
 # Copyright 2026 Autessa, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""The pinned autessa-firewall no longer offers ``overrides`` on inspect (autessa-python-internal#2)."""
+"""The firewall client takes no ``overrides`` on inspect."""
 
 from __future__ import annotations
 

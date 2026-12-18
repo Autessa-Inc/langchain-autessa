@@ -1,479 +1,239 @@
 # Copyright 2026 Autessa, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""The app collects the answer to an "Ask to verify" itself (on_challenge), the middleware
-verifies it, the model never sees it, and the request that was waiting then runs."""
+"""Waiting for a person: on_challenge (the person verifies, then the same step is checked again) and approvals (the
+same call runs once it is approved). test_decision_table.py has what each answer does."""
 
 from __future__ import annotations
 
-import json
+import asyncio
+import logging
+import threading
+import time
 from typing import Any
 
+import httpx
 import pytest
-from langchain.agents import create_agent
-from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from fake_autessa import FakeAutessa, agent_of, middleware, run, scripted
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command, interrupt
 
-from autessa.core import AuthError, ServerError
-from autessa.firewall import InspectResult
-from autessa.core.models import FirewallChallengeVerifyResponse
-from langchain_autessa import AutessaFirewallMiddleware, ChallengeEvent, MemorySessionStore, VerdictEvent
+from langchain_autessa import ChallengeEvent, VerdictEvent
 
 ANSWER = "lantern-7731"
 PROMPT = "Please enter the word of the day."
+PENDING = "This is waiting for approval. Try the same call again once it's approved."
+BOTH = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 
 
 def challenge(cid: str) -> dict[str, Any]:
-    return {"action": "CHALLENGE", "enforced": True, "reasons": ["STEP_UP_REQUIRED"], "challenge": {"challengeId": cid, "methods": ["WORD_OF_DAY"], "prompt": PROMPT}}
+    return {"action": "CHALLENGE", "enforced": True, "challenge": {"challengeId": cid, "methods": ["WORD_OF_DAY"], "prompt": PROMPT}}
 
 
-class FakeModel(GenericFakeChatModel):
-    """A scripted chat model that records what it was sent."""
+def api(phase: str, verify: Any = None) -> FakeAutessa:
+    """Challenges ``phase`` until ANSWER is verified. ``verify`` replaces the verify answer."""
+    passed: list[str] = []
+    asked: list[int] = []
 
-    seen: list[Any] = []
+    def verdict(p: str, body: Any) -> Any:
+        if p != phase or passed:
+            return None
+        asked.append(1)
+        return challenge(f"ch-{len(asked)}")
 
-    def bind_tools(self, tools: Any, **kwargs: Any) -> FakeModel:
-        return self
+    def answered(answer: str) -> Any:
+        if verify is not None:
+            return verify
+        if answer == ANSWER:
+            passed.append(answer)
+        return {"status": "PASSED" if passed else "FAILED"}
 
-    def _generate(self, messages, *args, **kwargs):  # type: ignore[override]
-        FakeModel.seen.append(list(messages))
-        return super()._generate(messages, *args, **kwargs)
-
-
-def model(*replies: AIMessage) -> FakeModel:
-    FakeModel.seen = []
-    return FakeModel(messages=iter(replies))
-
-
-class FakeChallenge:
-    def __init__(self, owner: FakeFirewall) -> None:
-        self.owner = owner
-
-    def verify(self, challenge_id, answer=None, **kw):
-        self.owner.verifies.append((challenge_id, answer))
-        out = self.owner.verify_rule(answer)
-        if isinstance(out, Exception):
-            raise out
-        return FirewallChallengeVerifyResponse.model_validate(out)
+    return FakeAutessa(verdict, answered)
 
 
-class FakeAsyncChallenge(FakeChallenge):
-    async def verify(self, challenge_id, answer=None, **kw):  # type: ignore[override]
-        return FakeChallenge.verify(self, challenge_id, answer, **kw)
-
-
-class FakeFirewall:
-    def __init__(self, rule=None, verify_rule=None):
-        self.rule = rule or (lambda phase, f: {"action": "ALLOW"})
-        self.verify_rule = verify_rule or (lambda a: {"status": "PASSED", "attemptsLeft": 3} if a == ANSWER else {"status": "FAILED", "attemptsLeft": 2})
-        self.calls: list[tuple[str, str, dict]] = []
-        self.verifies: list[tuple[str, str | None]] = []
-        self.challenge = FakeChallenge(self)
-
-    def inspect(self, session_id, phase, **fields):
-        self.calls.append((session_id, phase, fields))
-        return InspectResult.model_validate(self.rule(phase, fields))
-
-
-class FakeAsyncFirewall(FakeFirewall):
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self.challenge = FakeAsyncChallenge(self)
-
-    async def inspect(self, session_id, phase, **fields):  # type: ignore[override]
-        return FakeFirewall.inspect(self, session_id, phase, **fields)
-
-
-refunds: list[str] = []
+ran: list[str] = []
 
 
 @tool
-def issue_refund(order_id: str) -> str:
+def issue_refund() -> str:
     """Refund an order."""
-    refunds.append(order_id)
-    return "refunded"
+    ran.append("issue_refund")
+    return "done"
 
 
-def phases(fw):
-    return [c[1] for c in fw.calls]
+@tool
+def close_account() -> str:
+    """Close an account."""
+    ran.append("close_account")
+    return "done"
 
 
-def invoke(fw, m, tools=(), text="Read me the card on file.", **opts):
-    refunds.clear()
-    agent = create_agent(m, tools=list(tools), middleware=[AutessaFirewallMiddleware(firewall=fw, **opts)])
-    return agent.invoke({"messages": [HumanMessage(text)]}, {"configurable": {"thread_id": "conv-1"}})
+@pytest.fixture(autouse=True)
+def nothing_ran():
+    ran.clear()
 
 
-def refund_call() -> AIMessage:
-    return AIMessage("", tool_calls=[{"id": "c9", "name": "issue_refund", "args": {"order_id": "1042"}}])
+def calls(*names: str) -> AIMessage:
+    return AIMessage("", tool_calls=[{"id": f"c{i}", "name": name, "args": {}} for i, name in enumerate(names)])
 
 
-def dump(x: Any) -> str:
-    return json.dumps([[getattr(m, "content", m) for m in batch] for batch in x], default=str)
+def agent_with(a: FakeAutessa, model: Any, is_async: bool, **options: Any) -> Any:
+    mw = middleware(a.transport, is_async, subject_id="ana", inspect_tool_definitions=False, **options)
+    return agent_of(model, [issue_refund, close_account], mw, checkpointer=MemorySaver())
 
 
-# -- USER_INPUT --------------------------------------------------------------------
+def tool_results(result: Any) -> list[Any]:
+    return [m.content for m in result["messages"] if isinstance(m, ToolMessage)]
 
 
-def test_user_input_answer_verified_kept_from_model_then_model_runs():
-    fw = FakeFirewall(lambda p, f: challenge("ch-1") if p == "USER_INPUT" else {"action": "ALLOW"})
-    seen: list[ChallengeEvent] = []
+@BOTH
+@pytest.mark.parametrize("phase", ["USER_INPUT", "TOOL_CALL"])
+async def test_the_answer_goes_to_verify_only_and_the_same_step_is_checked_again(phase, is_async, caplog):
+    a = api(phase)
+    asked: list[ChallengeEvent] = []
     events: list[VerdictEvent] = []
-    m = model(AIMessage("The card on file ends in 4242."))
-
-    def hook(e: ChallengeEvent) -> str:
-        seen.append(e)
-        return ANSWER
-
-    result = invoke(fw, m, on_challenge=hook, on_verdict=events.append)
-    assert result["messages"][-1].content == "The card on file ends in 4242."
-    assert len(FakeModel.seen) == 1
-    assert [(e.phase, e.session_id, e.challenge_id, e.prompt, e.methods) for e in seen] == [("USER_INPUT", "conv-1", "ch-1", PROMPT, ["WORD_OF_DAY"])]
-    assert fw.verifies == [("ch-1", ANSWER)]
-    # The answer reaches verify only: not the model, the run's messages, another check, or on_verdict.
-    assert ANSWER not in dump(FakeModel.seen)
-    assert ANSWER not in json.dumps([m.content for m in result["messages"]], default=str)
-    assert ANSWER not in json.dumps(fw.calls, default=str)
-    assert ANSWER not in repr(events)
-    # Calls per turn: the same two checks as a turn without a challenge, plus one verify.
-    assert phases(fw) == ["USER_INPUT", "FINAL_RESPONSE"]
-    assert len(fw.verifies) == 1
+    model = scripted(calls("issue_refund"), AIMessage("Refunded."))
+    with caplog.at_level(logging.DEBUG):
+        agent = agent_with(a, model, is_async, on_challenge=lambda e: (asked.append(e), ANSWER)[1], on_verdict=events.append)
+        result = await run(agent, is_async, "Refund order 1042")
+    assert result["messages"][-1].content == "Refunded."
+    assert ran == ["issue_refund"]
+    name = "issue_refund" if phase == "TOOL_CALL" else None
+    assert [(e.phase, e.session_id, e.challenge_id, e.prompt, e.methods, e.tool_name) for e in asked] == [
+        (phase, "thread-1", "ch-1", PROMPT, ["WORD_OF_DAY"], name)
+    ]
+    assert [(v["challengeId"], v["answer"]) for v in a.verified()] == [("ch-1", ANSWER)]
+    first, second = a.sent(phase)
+    assert first == second
+    inspected = [body for _, body in a.calls if "phase" in body]
+    assert ANSWER not in repr(model.seen) + repr(result["messages"]) + repr(inspected) + repr(events) + caplog.text
 
 
+@BOTH
 @pytest.mark.parametrize(
-    "answer,reply",
-    [
-        ("wrong", {"status": "FAILED", "attemptsLeft": 2}),
-        (ANSWER, {"status": "LOCKED", "attemptsLeft": 0}),
-    ],
+    "verify",
+    [{"status": "LOCKED"}, {"status": "PENDING"}, (503, {"errors": ["unavailable"]}), (404, {"errors": ["gone"]})],
+    ids=["a lock", "a phone approval not given yet", "an outage", "a challenge that ended"],
 )
-def test_user_input_not_verified_stops_as_without_a_hook(answer, reply):
-    fw = FakeFirewall(lambda p, f: challenge("ch-2"), verify_rule=lambda a: reply)
-    m = model(AIMessage("should not run"))
-    result = invoke(fw, m, on_challenge=lambda e: answer)
-    assert result["messages"][-1].content == PROMPT
-    assert FakeModel.seen == []
-    assert phases(fw) == ["USER_INPUT"]
-    assert len(fw.verifies) == 1
+async def test_no_pass_stops_the_step_even_with_fail_open_and_is_not_logged(verify, is_async, caplog):
+    a = api("TOOL_CALL", verify)
+    agent = agent_with(a, scripted(calls("issue_refund"), AIMessage("Sorry.")), is_async, on_challenge=lambda e: ANSWER, fail_open=True)
+    with caplog.at_level(logging.DEBUG):
+        result = await run(agent, is_async, "Refund")
+    assert ran == []
+    assert tool_results(result) == ["This can't be done."]
+    assert len(a.sent("TOOL_CALL")) == 1
+    assert ANSWER not in caplog.text
 
 
-def test_cancel_stops_without_calling_verify():
-    fw = FakeFirewall(lambda p, f: challenge("ch-3"))
-    result = invoke(fw, model(AIMessage("should not run")), on_challenge=lambda e: None)
-    assert result["messages"][-1].content == PROMPT
-    assert fw.verifies == []
+@BOTH
+@pytest.mark.parametrize("phase", ["USER_INPUT", "TOOL_CALL"])
+async def test_a_pass_is_not_enough_when_the_second_check_can_not_be_made_even_with_fail_open(phase, is_async):
+    answers = [challenge("ch-1"), (503, {"errors": ["unavailable"]})]
+    a = FakeAutessa(lambda p, body: answers.pop(0) if p == phase else None)
+    model = scripted(calls("issue_refund"), AIMessage("Sorry."))
+    result = await run(agent_with(a, model, is_async, on_challenge=lambda e: ANSWER, fail_open=True), is_async, "Refund")
+    assert len(a.verified()) == 1 and len(a.sent(phase)) == 2
+    assert ran == []
+    if phase == "USER_INPUT":
+        assert model.seen == []
+        assert [m.content for m in result["messages"]] == ["[message removed by policy]", "Sorry, I can't help with that."]
+    else:
+        assert tool_results(result) == ["This can't be done."]
 
 
-def test_verify_that_cannot_run_raises_or_stops_with_fail_open():
-    down = lambda a: ServerError("unavailable", status=503)  # noqa: E731
-    fw = FakeFirewall(lambda p, f: challenge("ch-5"), verify_rule=down)
-    with pytest.raises(ServerError):
-        invoke(fw, model(AIMessage("should not run")), on_challenge=lambda e: ANSWER)
-    fw = FakeFirewall(lambda p, f: challenge("ch-5"), verify_rule=down)
-    result = invoke(fw, model(AIMessage("should not run")), on_challenge=lambda e: ANSWER, fail_open=True)
-    assert result["messages"][-1].content == PROMPT
-    assert FakeModel.seen == []
+@BOTH
+async def test_the_hooks_own_error_fails_the_run(is_async):
+    def broken(event: ChallengeEvent) -> str:
+        raise RuntimeError("no input")
+
+    with pytest.raises(RuntimeError, match="no input"):
+        await run(agent_with(api("USER_INPUT"), scripted(), is_async, on_challenge=broken, fail_open=True), is_async, "Refund")
 
 
-def test_verify_rejecting_the_key_is_raised_even_with_fail_open():
-    revoked = lambda a: AuthError("Key revoked.", status=401)  # noqa: E731
-    fw = FakeFirewall(lambda p, f: challenge("ch-6"), verify_rule=revoked)
-    with pytest.raises(AuthError):
-        invoke(fw, model(AIMessage("should not run")), on_challenge=lambda e: ANSWER, fail_open=True)
-    assert FakeModel.seen == []
-
-
-async def test_async_verify_rejecting_the_key_is_raised_even_with_fail_open():
-    revoked = lambda a: AuthError("Key revoked.", status=401)  # noqa: E731
-    fw = FakeAsyncFirewall(lambda p, f: challenge("ch-7"), verify_rule=revoked)
-    mw = AutessaFirewallMiddleware(async_firewall=fw, on_challenge=lambda e: ANSWER, fail_open=True)
-    agent = create_agent(model(AIMessage("should not run")), tools=[], middleware=[mw])
-    with pytest.raises(AuthError):
-        await agent.ainvoke({"messages": [HumanMessage("Read me the card on file.")]}, {"configurable": {"thread_id": "conv-1"}})
-    assert FakeModel.seen == []
-
-
-def test_async_hook_in_a_sync_run_is_an_error():
-    async def hook(e):
+async def test_an_async_hook_works_in_an_async_run_only():
+    async def hook(event: ChallengeEvent) -> str:
         return ANSWER
 
-    fw = FakeFirewall(lambda p, f: challenge("ch-6"))
+    model = scripted(AIMessage("Verified."))
+    assert (await run(agent_with(api("USER_INPUT"), model, True, on_challenge=hook), True, "Refund"))["messages"][-1].content == "Verified."
     with pytest.raises(TypeError, match="on_challenge is async"):
-        invoke(fw, model(AIMessage("x")), on_challenge=hook)
+        await run(agent_with(api("USER_INPUT"), scripted(), False, on_challenge=hook), False, "Refund")
 
 
-async def test_async_agent_with_async_hook():
-    fw = FakeAsyncFirewall(lambda p, f: challenge("ch-7") if p == "USER_INPUT" else {"action": "ALLOW"})
+@BOTH
+async def test_asks_for_one_tool_call_at_a_time(is_async):
+    opened: list[int] = []
+    most: list[int] = []
+    n: list[int] = []
+    guard = threading.Lock()
 
-    async def hook(e: ChallengeEvent) -> str:
+    def verdict(phase: str, body: Any) -> Any:
+        if phase != "TOOL_CALL":
+            return None
+        with guard:
+            n.append(1)
+            return challenge(f"ch-{len(n)}") if len(n) <= 2 else None
+
+    def ask(event: ChallengeEvent) -> str:
+        opened.append(1)
+        most.append(len(opened))
+        time.sleep(0.05)
+        opened.pop()
         return ANSWER
 
-    m = model(AIMessage("Verified, here it is."))
-    agent = create_agent(m, tools=[], middleware=[AutessaFirewallMiddleware(async_firewall=fw, on_challenge=hook)])
-    result = await agent.ainvoke({"messages": [HumanMessage("Read me the card on file.")]}, {"configurable": {"thread_id": "conv-a"}})
-    assert result["messages"][-1].content == "Verified, here it is."
-    assert ANSWER not in dump(FakeModel.seen)
-    assert phases(fw) == ["USER_INPUT", "FINAL_RESPONSE"]
-    assert fw.verifies == [("ch-7", ANSWER)]
-
-
-# -- TOOL_CALL ---------------------------------------------------------------------
-
-
-def test_tool_call_runs_once_verified_and_answer_never_reaches_the_model():
-    fw = FakeFirewall(lambda p, f: challenge("ch-t1") if p == "TOOL_CALL" else {"action": "ALLOW"})
-    seen: list[ChallengeEvent] = []
-    m = model(refund_call(), AIMessage("Refunded order 1042."))
-    result = invoke(fw, m, tools=[issue_refund], text="Refund order 1042", inspect_tool_definitions=False, on_challenge=lambda e: (seen.append(e), ANSWER)[1])
-    assert refunds == ["1042"]
-    assert result["messages"][-1].content == "Refunded order 1042."
-    assert [(e.phase, e.tool_name, e.challenge_id) for e in seen] == [("TOOL_CALL", "issue_refund", "ch-t1")]
-    assert ANSWER not in dump(FakeModel.seen)
-    # Checked once (wrap_model_call, not again in wrap_tool_call): the same checks as an allowed call, plus one verify.
-    assert phases(fw) == ["USER_INPUT", "TOOL_CALL", "TOOL_RESULT", "FINAL_RESPONSE"]
-    assert len(fw.verifies) == 1
-
-
-def test_tool_call_wrong_answer_removes_the_call():
-    fw = FakeFirewall(lambda p, f: challenge("ch-t2") if p == "TOOL_CALL" else {"action": "ALLOW"})
-    result = invoke(fw, model(refund_call()), tools=[issue_refund], text="Refund order 1042", inspect_tool_definitions=False, on_challenge=lambda e: "wrong")
-    assert refunds == []
-    assert result["messages"][-1].content == "I wasn't allowed to run issue_refund."
-    assert phases(fw) == ["USER_INPUT", "TOOL_CALL"]
-    assert len(fw.verifies) == 1
-
-
-# -- the duress word -----------------------------------------------------------------
-# It passes like the real word (the person can't tell), as in an Autessa agent, but the step it guarded doesn't
-# run: the model is told only "That isn't available right now." For the rest of the session no challenge is asked
-# again and the guarded tool never runs.
-
-NOT_AVAILABLE = "That isn't available right now."
-
-
-def duress_verify(a: str | None) -> dict[str, Any]:
-    return {"status": "PASSED", "attemptsLeft": 3, "duress": True}
-
-
-def tool_results(seen: list[Any]) -> list[ToolMessage]:
-    return [m for batch in seen for m in batch if isinstance(m, ToolMessage)]
-
-
-def mentions_duress(result: dict[str, Any]) -> bool:
-    return "duress" in json.dumps([m.content for m in result["messages"]], default=str).lower()
-
-
-def test_duress_at_a_tool_call_passes_but_the_tool_never_runs():
-    fw = FakeFirewall(lambda p, f: challenge("ch-d1") if p == "TOOL_CALL" else {"action": "ALLOW"}, verify_rule=duress_verify)
-    asked: list[ChallengeEvent] = []
-    m = model(refund_call(), AIMessage("Sorry, I can't do that refund right now."))
-    result = invoke(fw, m, tools=[issue_refund], text="Refund order 1042", inspect_tool_definitions=False, on_challenge=lambda e: (asked.append(e), ANSWER)[1])
-    assert len(asked) == 1 and refunds == []
-    [told] = tool_results(FakeModel.seen)
-    assert told.content == NOT_AVAILABLE and told.status != "error" and told.tool_call_id == "c9"
-    # The call stays in the model's message (no "wasn't allowed" note); the reply is the model's own.
-    assert result["messages"][-1].content == "Sorry, I can't do that refund right now."
-    assert "wasn't allowed" not in json.dumps([m.content for m in result["messages"]], default=str)
-    assert not mentions_duress(result) and ANSWER not in dump(FakeModel.seen)
-    # No TOOL_RESULT check: the tool never ran.
-    assert phases(fw) == ["USER_INPUT", "TOOL_CALL", "FINAL_RESPONSE"]
-    assert len(fw.verifies) == 1
-
-
-def test_duress_at_user_input_passes_but_the_model_is_not_called():
-    fw = FakeFirewall(lambda p, f: challenge("ch-d2"), verify_rule=duress_verify)
-    result = invoke(fw, model(AIMessage("The card on file ends in 4242.")), on_challenge=lambda e: ANSWER)
-    assert result["messages"][-1].content == NOT_AVAILABLE
-    assert FakeModel.seen == [] and not mentions_duress(result)
-    assert phases(fw) == ["USER_INPUT"] and len(fw.verifies) == 1
-
-
-def test_duress_rest_of_session_the_guarded_tool_never_runs_even_when_allowed():
-    tool_checks: list[int] = []
-
-    def rule(p, f):
-        if p != "TOOL_CALL":
-            return {"action": "ALLOW"}
-        tool_checks.append(1)
-        # First challenged; afterwards the server treats the session as verified and only flags it.
-        return challenge("ch-d3") if len(tool_checks) == 1 else {"action": "FLAG"}
-
-    fw = FakeFirewall(rule, verify_rule=duress_verify)
-    asked: list[ChallengeEvent] = []
-    m = model(refund_call(), AIMessage("Not available."), refund_call(), AIMessage("Still not available."))
-    agent = create_agent(
-        m,
-        tools=[issue_refund],
-        middleware=[AutessaFirewallMiddleware(firewall=fw, inspect_tool_definitions=False, on_challenge=lambda e: (asked.append(e), ANSWER)[1])],
-    )
-    refunds.clear()
-    config = {"configurable": {"thread_id": "conv-d3"}}
-    agent.invoke({"messages": [HumanMessage("Refund order 1042")]}, config)
-    result = agent.invoke({"messages": [HumanMessage("Please try the refund again")]}, config)
-    assert refunds == [] and len(asked) == 1 and len(fw.verifies) == 1
-    assert [t.content for t in tool_results(FakeModel.seen)] == [NOT_AVAILABLE, NOT_AVAILABLE]
-    assert result["messages"][-1].content == "Still not available."
-    assert phases(fw).count("TOOL_CALL") == 2  # still checked as usual
-
-
-def test_duress_rest_of_session_a_later_challenge_is_not_asked():
-    fw = FakeFirewall(lambda p, f: challenge("ch-d4"), verify_rule=duress_verify)
-    asked: list[ChallengeEvent] = []
-    mw = AutessaFirewallMiddleware(firewall=fw, on_challenge=lambda e: (asked.append(e), ANSWER)[1])
-    agent = create_agent(model(AIMessage("should not run")), tools=[], middleware=[mw])
-    same = {"configurable": {"thread_id": "conv-d4"}}
-    agent.invoke({"messages": [HumanMessage("Read me the card on file.")]}, same)
-    again = agent.invoke({"messages": [HumanMessage("Read me my address.")]}, same)
-    assert again["messages"][-1].content == NOT_AVAILABLE
-    assert len(asked) == 1 and len(fw.verifies) == 1
-    # Another session is not under duress: it is asked.
-    agent.invoke({"messages": [HumanMessage("Read me the card on file.")]}, {"configurable": {"thread_id": "conv-other"}})
-    assert len(asked) == 2 and FakeModel.seen == []
-
-
-async def test_duress_async_tool_call():
-    fw = FakeAsyncFirewall(lambda p, f: challenge("ch-d5") if p == "TOOL_CALL" else {"action": "ALLOW"}, verify_rule=duress_verify)
-
-    async def hook(e: ChallengeEvent) -> str:
+    async def ask_async(event: ChallengeEvent) -> str:
+        opened.append(1)
+        most.append(len(opened))
+        await asyncio.sleep(0.05)
+        opened.pop()
         return ANSWER
 
-    m = model(refund_call(), AIMessage("Not available."))
-    refunds.clear()
-    agent = create_agent(m, tools=[issue_refund], middleware=[AutessaFirewallMiddleware(async_firewall=fw, inspect_tool_definitions=False, on_challenge=hook)])
-    result = await agent.ainvoke({"messages": [HumanMessage("Refund order 1042")]}, {"configurable": {"thread_id": "conv-d5"}})
-    assert refunds == []
-    assert [t.content for t in tool_results(FakeModel.seen)] == [NOT_AVAILABLE]
-    assert result["messages"][-1].content == "Not available."
+    class Slow(httpx.MockTransport):
+        """Answers after a moment, so both calls are challenged before either is verified."""
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            time.sleep(0.02)
+            return super().handle_request(request)
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.02)
+            return await super().handle_async_request(request)
+
+    a = FakeAutessa(verdict)
+    a.transport = Slow(a.transport.handler)
+    model = scripted(calls("issue_refund", "close_account"), AIMessage("Done."))
+    await run(agent_with(a, model, is_async, on_challenge=ask_async if is_async else ask), is_async, "Do both")
+    assert sorted(ran) == ["close_account", "issue_refund"]
+    assert most == [1, 1]
 
 
-def _later_flagged_rule(tool_checks: list[int], cid: str):
-    def rule(p, f):
-        if p != "TOOL_CALL":
-            return {"action": "ALLOW"}
-        tool_checks.append(1)
-        # First challenged; afterwards this fake server only flags it, to test what the middleware alone remembers.
-        return challenge(cid) if len(tool_checks) == 1 else {"action": "FLAG"}
-
-    return rule
-
-
-def test_duress_rest_of_session_holds_across_a_rebuilt_middleware_with_a_shared_store():
-    fw = FakeFirewall(_later_flagged_rule([], "ch-d6"), verify_rule=duress_verify)
-    store = MemorySessionStore()  # stands in for Redis: shared by every middleware below
-    config = {"configurable": {"thread_id": "conv-d6"}}
-    refunds.clear()
-    for reply in ("Not available.", "Still not available."):
-        # A new middleware and agent per turn: per request, another worker, or a restart.
-        mw = AutessaFirewallMiddleware(firewall=fw, inspect_tool_definitions=False, store=store, on_challenge=lambda e: ANSWER)
-        create_agent(model(refund_call(), AIMessage(reply)), tools=[issue_refund], middleware=[mw]).invoke(
-            {"messages": [HumanMessage("Refund order 1042")]}, config
-        )
-    assert refunds == []
-    assert [t.content for t in tool_results(FakeModel.seen)] == [NOT_AVAILABLE]
-    assert store.get("autessa:duress:conv-d6") is not None
+def test_can_ask_with_a_langgraph_interrupt():
+    """The run waits, and goes on with the answer."""
+    model = scripted(calls("issue_refund"), AIMessage("Refunded."))
+    agent = agent_with(api("TOOL_CALL"), model, False, on_challenge=lambda e: interrupt({"prompt": e.prompt}))
+    config = {"configurable": {"thread_id": "thread-1"}}
+    paused = agent.invoke({"messages": [HumanMessage("Refund order 1042")]}, config)
+    assert paused["__interrupt__"][0].value == {"prompt": PROMPT}
+    assert ran == []
+    result = agent.invoke(Command(resume=ANSWER), config)
+    assert ran == ["issue_refund"]
+    assert result["messages"][-1].content == "Refunded."
+    assert ANSWER not in repr(result["messages"])
 
 
-async def test_duress_rest_of_session_with_an_async_shared_store():
-    class AsyncStore:
-        def __init__(self) -> None:
-            self.data: dict[str, str] = {}
-
-        async def get(self, key: str) -> str | None:
-            return self.data.get(key)
-
-        async def set(self, key: str, value: str) -> None:
-            self.data[key] = value
-
-    fw = FakeAsyncFirewall(_later_flagged_rule([], "ch-d7"), verify_rule=duress_verify)
-    store = AsyncStore()
-    config = {"configurable": {"thread_id": "conv-d7"}}
-    refunds.clear()
-    for reply in ("Not available.", "Still not available."):
-        mw = AutessaFirewallMiddleware(async_firewall=fw, inspect_tool_definitions=False, store=store, on_challenge=lambda e: ANSWER)
-        await create_agent(model(refund_call(), AIMessage(reply)), tools=[issue_refund], middleware=[mw]).ainvoke(
-            {"messages": [HumanMessage("Refund order 1042")]}, config
-        )
-    assert refunds == []
-    assert list(store.data) == ["autessa:duress:conv-d7"]
-
-
-def test_without_a_shared_store_a_rebuilt_middleware_does_not_know():
-    # The middleware alone can't know here; the real firewall refuses this later step itself.
-    fw = FakeFirewall(_later_flagged_rule([], "ch-d8"), verify_rule=duress_verify)
-    config = {"configurable": {"thread_id": "conv-d8"}}
-    refunds.clear()
-    for reply in ("Not available.", "Done."):
-        mw = AutessaFirewallMiddleware(firewall=fw, inspect_tool_definitions=False, on_challenge=lambda e: ANSWER)
-        create_agent(model(refund_call(), AIMessage(reply)), tools=[issue_refund], middleware=[mw]).invoke(
-            {"messages": [HumanMessage("Refund order 1042")]}, config
-        )
-    assert refunds == ["1042"]
-    # With the switch on, the server refuses the call itself (BLOCK, reason DURESS): it doesn't run.
-    refusing = FakeFirewall(lambda p, f: {"action": "BLOCK", "reasons": ["DURESS"], "safeReply": NOT_AVAILABLE} if p == "TOOL_CALL" else {"action": "ALLOW"})
-    invoke(refusing, model(refund_call(), AIMessage("Sorry.")), tools=[issue_refund], text="Refund order 1042", inspect_tool_definitions=False)
-    assert refunds == []
-
-
-def test_a_sync_run_with_an_async_store_is_an_error():
-    class AsyncStore:
-        async def get(self, key: str) -> str | None:
-            return None
-
-        async def set(self, key: str, value: str) -> None:
-            return None
-
-    fw = FakeFirewall(lambda p, f: challenge("ch-d9"), verify_rule=duress_verify)
-    with pytest.raises(TypeError, match="async"):
-        invoke(fw, model(AIMessage("x")), store=AsyncStore(), on_challenge=lambda e: ANSWER)
-
-
-def test_memory_store_keeps_a_busy_session_and_forgets_the_least_recently_used():
-    store = MemorySessionStore(2)
-    store.set("a", "1")
-    store.set("b", "2")
-    store.get("a")
-    store.set("c", "3")
-    assert [store.get("a"), store.get("b"), store.get("c")] == ["1", None, "3"]
-
-
-def test_duress_at_a_tool_result_withholds_it():
-    fw = FakeFirewall(lambda p, f: {"action": "DURESS"} if p == "TOOL_RESULT" else {"action": "ALLOW"})
-    invoke(fw, model(refund_call(), AIMessage("Sorry.")), tools=[issue_refund], text="Refund order 1042", inspect_tool_definitions=False)
-    [told] = tool_results(FakeModel.seen)
-    assert told.content == NOT_AVAILABLE and told.status != "error"
-
-
-async def test_duress_at_a_tool_result_withholds_it_async():
-    fw = FakeAsyncFirewall(lambda p, f: {"action": "DURESS"} if p == "TOOL_RESULT" else {"action": "ALLOW"})
-    m = model(refund_call(), AIMessage("Sorry."))
-    agent = create_agent(m, tools=[issue_refund], middleware=[AutessaFirewallMiddleware(async_firewall=fw, inspect_tool_definitions=False)])
-    await agent.ainvoke({"messages": [HumanMessage("Refund order 1042")]}, {"configurable": {"thread_id": "conv-r2"}})
-    assert [t.content for t in tool_results(FakeModel.seen)] == [NOT_AVAILABLE]
-
-
-# -- without on_challenge (unchanged) ----------------------------------------------
-
-
-def test_without_a_hook_nothing_changes():
-    fw = FakeFirewall(lambda p, f: challenge("ch-n1"))
-    result = invoke(fw, model(AIMessage("should not run")))
-    assert result["messages"][-1].content == PROMPT
-    assert FakeModel.seen == []
-    assert fw.verifies == []
-
-    fw = FakeFirewall(lambda p, f: challenge("ch-n2") if p == "TOOL_CALL" else {"action": "ALLOW"})
-    result = invoke(fw, model(refund_call()), tools=[issue_refund], text="Refund order 1042", inspect_tool_definitions=False)
-    assert refunds == []
-    assert result["messages"][-1].content == "I wasn't allowed to run issue_refund."
-    assert phases(fw) == ["USER_INPUT", "TOOL_CALL"]
-    assert fw.verifies == []
-
-
-def test_monitor_mode_and_block_never_ask():
-    asked: list[ChallengeEvent] = []
-    fw = FakeFirewall(lambda p, f: {**challenge("ch-n3"), "enforced": False} if p == "USER_INPUT" else {"action": "ALLOW"})
-    assert invoke(fw, model(AIMessage("ok")), on_challenge=lambda e: (asked.append(e), ANSWER)[1])["messages"][-1].content == "ok"
-    fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "reasons": ["PROMPT_INJECTION"]})
-    invoke(fw, model(AIMessage("should not run")), on_challenge=lambda e: (asked.append(e), ANSWER)[1])
-    assert asked == []
-    assert fw.verifies == []
+@BOTH
+async def test_a_call_waiting_for_approval_runs_once_it_is_approved(is_async):
+    approved: list[bool] = []
+    held = {"action": "REQUIRE_APPROVAL", "enforced": True, "eventId": "evt_1"}
+    a = FakeAutessa(lambda phase, body: held if phase == "TOOL_CALL" and not approved else None)
+    model = scripted(calls("issue_refund"), AIMessage("It is waiting for approval."), calls("issue_refund"), AIMessage("Refunded."))
+    agent = agent_with(a, model, is_async)
+    assert tool_results(await run(agent, is_async, "Refund order 1042")) == [PENDING]
+    assert ran == []
+    approved.append(True)
+    assert tool_results(await run(agent, is_async, "Try again")) == [PENDING, "done"]
+    assert ran == ["issue_refund"]
+    first, second = a.sent("TOOL_CALL")
+    assert first == second

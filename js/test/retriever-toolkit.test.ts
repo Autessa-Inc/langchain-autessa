@@ -48,9 +48,9 @@ describe('AutessaToolkit', () => {
   it('loads tools, checks definitions and drops blocked ones', async () => {
     const api = fakeAutessa({
       tools: agentTools,
-      verdicts: { TOOL_DEFINITIONS: { action: 'FLAG', findings: [{ kind: 'HIDDEN_INSTRUCTIONS', toolName: 'dump_table', action: 'BLOCK' }] } },
+      verdicts: { TOOL_DEFINITIONS: { action: 'BLOCK', enforced: true, findings: [{ kind: 'HIDDEN_INSTRUCTIONS', toolName: 'dump_table', action: 'BLOCK' }] } },
     });
-    const kit = await AutessaToolkit.fromApi({ client: api.client, sessionId: 'conv-1' });
+    const kit = await AutessaToolkit.fromApi({ client: api.client, sessionId: 'chat-conv-1' });
     expect(kit.getTools().map((t) => t.name)).toEqual(['send_sms', 'drive_search']);
     expect(api.calls[1]!.body.tools.map((t: any) => t.server)).toEqual(['autessa', 'autessa', 'autessa']);
   });

@@ -48,6 +48,11 @@ def _agent(**kw):
     return AutessaAgent(agent_id="agt_1", agents=Agents(KEY, base_url=BASE), async_agents=AsyncAgents(KEY, base_url=BASE), **kw)
 
 
+def _external_id(execute, call=0):
+    """The id the agent's tools get with the first message of a conversation."""
+    return json.loads(execute.calls[call].request.content)["environmentVariables"]["externalId"]
+
+
 @respx.mock
 def test_agent_keeps_one_conversation_per_thread():
     create, execute = _agent_routes()
@@ -58,19 +63,19 @@ def test_agent_keeps_one_conversation_per_thread():
     assert agent.invoke({"message": "Hi"}, {"configurable": {"thread_id": "thread-b"}}) == "[conv-2] Hi"
     assert create.call_count == 2
     first = json.loads(create.calls[0].request.content)
-    assert first["agentId"] == "agt_1" and first["externalId"] == "thread-a"
+    assert first["agentId"] == "agt_1" and _external_id(execute) == "thread-a"
     assert agent.conversation_id("thread-a") == "conv-1"
     assert json.loads(execute.calls[1].request.content)["conversationId"] == "conv-1"
 
 
 @respx.mock
 def test_agent_session_id_serves_runs_without_a_thread():
-    create, _ = _agent_routes()
+    create, execute = _agent_routes()
     agent = _agent(session_id="s-1")
     agent.invoke("one")
     agent.invoke({"messages": [SystemMessage("x"), HumanMessage("two"), AIMessage("ok")]})
     assert create.call_count == 1
-    assert json.loads(create.calls[0].request.content)["externalId"] == "s-1"
+    assert _external_id(execute) == "s-1"
 
 
 @respx.mock
@@ -92,7 +97,7 @@ class _ToolModel(GenericFakeChatModel):
 
 @respx.mock
 def test_agent_as_tool_in_another_agent():
-    create, _ = _agent_routes()
+    _, execute = _agent_routes()
     support = _agent(name="support_agent", description="Answers order questions.")
     tool = support.as_tool()
     assert tool.name == "support_agent" and tool.description == "Answers order questions."
@@ -105,7 +110,7 @@ def test_agent_as_tool_in_another_agent():
     result = outer.invoke({"messages": [HumanMessage("Ask support about order 1042.")]}, {"configurable": {"thread_id": "outer-7"}})
     tool_msg = next(m for m in result["messages"] if isinstance(m, ToolMessage))
     assert tool_msg.content == "[conv-1] Status of order 1042?"
-    assert json.loads(create.calls[0].request.content)["externalId"] == "outer-7"  # follows the caller's thread
+    assert _external_id(execute) == "outer-7"  # follows the caller's thread
 
 
 def test_agent_rejects_empty_input():

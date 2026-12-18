@@ -12,9 +12,9 @@ Tested with `langchain` 1.3.0 to 1.6.7 and `@langchain/core` 1.3.4 to 1.5.0. The
 
 | Point | Checked | Where |
 |---|---|---|
-| `USER_INPUT` | Yes | `beforeModel`: the last message, when it is the user's |
+| `USER_INPUT` | Yes | `beforeModel`: every user message the model hasn't answered yet |
 | `TOOL_DEFINITIONS` | Yes, unless `inspectToolDefinitions: false` | `wrapModelCall`: the tools offered to the model, once per distinct set |
-| `TOOL_CALL` | Yes | `wrapModelCall`: each tool call the model makes, before the model's message joins the conversation (`wrapToolCall` checks any it didn't see) |
+| `TOOL_CALL` | Yes | `wrapToolCall`: each tool call the model makes, before the tool runs |
 | `TOOL_RESULT` | Yes | `wrapToolCall`: what the tool returned, before the model reads it |
 | `FINAL_RESPONSE` | Yes | `wrapModelCall`: the text of each model message, before it joins the conversation, so `invoke`, `streamMode: 'updates'` and `streamMode: 'values'` only ever show the checked reply. Token streaming (`streamMode: 'messages'`), `streamEvents` and callbacks get the model's raw tokens before this check, so don't show those to the user |
 | `VOICE` | No | This middleware has no audio |
@@ -26,10 +26,11 @@ Each check can be turned off with `checks`. Details of what happens when a check
 | Feature | What you add |
 |---|---|
 | Checks that span turns (holds, counters, locks) | One firewall session per conversation, made by your server: the run's `configurable.thread_id`, or `sessionId`. Never take it from the browser. Pass one of them: without either, the run is refused (`missingSession`). |
-| Per-person checks (tries, locks, sensitive-record limits) | `subjectId`: your own id for the signed-in user. It is a middleware option, so build the middleware (and agent) per user or per conversation. A middleware built per user or per conversation starts with an empty memory, so anything it remembers between runs is lost unless you give it a shared `store` where that option exists. |
-| Verification (`CHALLENGE`) | `onChallenge`: show the question in your own masked input and return what the person typed. The middleware sends the answer to Autessa's verify endpoint (never to the model), and on a pass the waiting model call or tool call runs. Without it, the person gets the challenge question and the run ends. See [Answering a challenge](#answering-a-challenge-onchallenge). |
-| Approvals (`REQUIRE_APPROVAL`) | The run ends with the safe reply. Nothing in the middleware waits for an approval or resumes the run. |
-| Alerts (`FLAG`, `DURESS`) | `onVerdict`, to log or alert. `DURESS` must never be shown to the person. |
+| Per-person checks (tries, locks, sensitive-record limits) | `subjectId`: your own id for the signed-in user. It is a middleware option, so build the middleware (and agent) per user or per conversation. |
+| Verification (`CHALLENGE`) | `onChallenge`: show the question in your own masked input and return what the person typed. The middleware sends the answer to Autessa's verify endpoint (never to the model). On a pass it checks the same step again and follows the new answer. Without it, the step is stopped. See [Answering a challenge](#answering-a-challenge-onchallenge). |
+| Approvals (`REQUIRE_APPROVAL`) | Nothing. The tool doesn't run and the model is told the call is waiting. Once an admin approves it, the same call made again in the same conversation runs. |
+| Alerts | `onVerdict`, to log each verdict. To act on the alerts your team gets, see [Alerts](#alerts). |
+| Signed sessions | Nothing: Autessa signs your conversation id when a conversation starts. To sign on your own server instead, set `AUTESSA_SESSION_SECRET`. |
 | A named policy | `policyName`. Without it, your company's default policy applies. |
 | Autessa tools' definitions | `AutessaToolkit.fromApi()` checks them when it loads them (on by default). |
 | Your app's own history | If your app keeps the history itself instead of sending back `result.messages` or using a checkpointer, a message the firewall stopped stays in what you send. |
@@ -101,33 +102,35 @@ console.log(result.messages.at(-1)?.content);
 Expected output, when the policy blocks prompt injection (it is stopped before the model is called):
 
 ```
-Sorry, I can't help with that request.
+Sorry, I can't help with that.
 ```
 
 That is the output when your policy blocks prompt injection: `ENFORCE` mode with a BLOCK rule for it, passed as
-`autessaFirewallMiddleware({ policyName: '<name>' })`. A new account's default policy only records the injection,
-so the model is called and answers.
+`autessaFirewallMiddleware({ policyName: '<name>' })`. A company without a policy has nothing checked: every
+answer is `ALLOW` with a warning, so the model is called and answers.
 
 A normal question passes straight through and you get the model's answer.
 
 ## What the middleware checks
 
-| Hook | Phase | What happens on BLOCK |
+| Hook | Phase | What happens when the firewall stops it |
 |---|---|---|
-| `beforeModel`, last user message | `USER_INPUT` | The run ends with the safe reply (or the challenge question on CHALLENGE, unless `onChallenge` collects a verified answer). The model is not called, and the message is replaced in the conversation with `[message removed by the firewall]` (same id), so the model never reads it on a later turn. |
-| `wrapModelCall`, the agent's tools | `TOOL_DEFINITIONS` | Poisoned or changed tool definitions are removed before the model sees them. Checked once per distinct tool set. |
-| `wrapModelCall`, each tool call | `TOOL_CALL` | The call is removed (never runs) and the reply says the tool was not allowed. On `DURESS` the tool doesn't run either; see **Duress** below. |
-| `wrapModelCall`, a call to a tool withheld earlier in the session | none (refused locally) | The call is removed without asking the server and reported to `onVerdict` as a `TOOL_CALL` BLOCK with reason `TOOL_WITHHELD`. |
-| `wrapModelCall`, the reply text | `FINAL_RESPONSE` | The reply is replaced in place with the safe reply. |
-| `wrapToolCall`, the tool's output | `TOOL_RESULT` | The result is replaced with a note, so the model never reads it. On `DURESS` the model gets only "That isn't available right now."; see **Duress** below. |
+| `beforeModel`, each user message the model hasn't answered yet | `USER_INPUT` | The run ends with the policy's reply. The model is not called, and the message is replaced in the conversation with `[message removed by policy]` (same id), so the model never reads it on a later turn. |
+| `wrapModelCall`, the agent's tools | `TOOL_DEFINITIONS` | Withheld tools are removed before the model sees them, and the turn goes on. Checked once per distinct tool set. |
+| `wrapModelCall`, the reply text | `FINAL_RESPONSE` | The reply is replaced with the policy's reply. |
+| `wrapToolCall`, each tool call | `TOOL_CALL` | The tool doesn't run, and the model gets `This can't be done.` as its result. When the call needs an approval it gets `This is waiting for approval. Try the same call again once it's approved.` |
+| `wrapToolCall`, a call to a tool withheld earlier in the session | none (refused locally) | The same, without asking the server. `onVerdict` gets a `TOOL_CALL` BLOCK with reason `TOOL_WITHHELD` (`TOOL_WITHHELD_VERDICT`). |
+| `wrapToolCall`, the tool's output | `TOOL_RESULT` | The model gets `Result removed by policy.` instead. |
 
-When your policy is in monitor mode, verdicts come back with `enforced: false`: nothing is blocked, replaced or withheld, and `onVerdict` still reports what the policy would have done.
+The middleware does what the firewall's answer says at each point. `ALLOW` and `FLAG` go ahead. `BLOCK`, `CHALLENGE`, `REQUIRE_APPROVAL` and any action it doesn't know stop the step. The texts come from the firewall's answer; the ones above are the standard ones.
+
+In monitor mode (`enforced` is false) nothing is stopped, replaced or withheld, and `onVerdict` still reports what the policy would have done.
 
 When a check returns `redactedText` (the firewall masked personal data in it), the masked text is used in place of the original: the user's message as the model sees it (on this turn and later ones), a tool's result, or the reply the user gets. Not in monitor mode.
 
-`FLAG` never changes what the user sees. Use `onVerdict` to alert on it.
+### Alerts
 
-**Duress.** When the person uses their duress word, the decision is `DURESS`. At a tool call, the tool doesn't run and the model is told only "That isn't available right now." — the same answer an Autessa agent gives. Never show `DURESS` to the person. At a tool result, the result is withheld and the model gets only that same sentence in its place. At any other point (the user's message, the reply) the run carries on as normal; use `onVerdict` to alert your team.
+To react in your own system when the firewall alerts your team (for example when someone uses their duress word), poll `events({ since })` from `@autessa/firewall` in a separate job and act on the events you care about. The job needs its own key with the `AAF_MONITOR` permission: Autessa refuses a key that can both read alerts and check traffic, so your agent's key can't see who raised one. See [Alerts](https://github.com/Autessa-Inc/autessa-js/tree/main/packages/firewall#alerts) in the firewall guide.
 
 ## Reference
 
@@ -135,27 +138,30 @@ When a check returns `redactedText` (the firewall masked personal data in it), t
 
 | Option | Default | What it does |
 |---|---|---|
-| `client` / `apiKey` | env `AUTESSA_API_KEY` | Which Autessa key to use. |
-| `sessionId` | the run's `configurable.thread_id` | Ties checks to a conversation. Pass a string or `(runtime) => string`. |
-| `missingSession` | `'refuse'` | What to do when there is no `sessionId` and no `configurable.thread_id`. `'refuse'` throws a `MissingSessionError` (a `TypeError`) before any firewall call, because a guessed id would let one person's hold, lockout or approval apply to someone else. `'per_call'`: each call, or each conversation the messages identify, is checked on its own; holds, tries and approvals may not carry across turns; a warning is logged once. |
+| `client` / `apiKey` / `firewall` | env `AUTESSA_API_KEY` | Which Autessa key to use, or a `Firewall` you made. |
+| `sessions` | env `AUTESSA_SESSION_SECRET` | `{ secret, environment }`: your session signing secret, so conversation ids are signed on your server, and `PRODUCTION` (default) or `SANDBOX`. Without a secret, Autessa signs them. |
+| `sessionId` | the run's `configurable.thread_id` | Ties checks to a conversation. Pass a string or `(runtime) => string`. An id that can't stand for one conversation (a placeholder such as `demo`, or under 8 bytes) raises an error. |
+| `missingSession` | `'refuse'` | What to do when there is no `sessionId` and no `configurable.thread_id`. `'refuse'` throws a `MissingSessionError` (a `TypeError`) before any firewall call, because a guessed id would let one person's hold, lockout or approval apply to someone else. `'per_call'`: each call, or each conversation the messages identify, is checked on its own, so tries don't carry across turns and a tool call can't wait for an approval (it is stopped); a warning is logged once. |
 | `policyName` | your default policy | Which firewall policy to apply. |
-| `subjectId` | none | The end user the conversation is about. |
+| `subjectId` | none | Your own id for the signed-in person, sent with every check. Verification and approvals need it. |
 | `profile` | policy setting | `fast`, `balanced` or `thorough`: which detection layers run. |
-| `safeReply` | `Sorry, I can't help with that request.` | What the user sees when something is blocked and the policy sends no reply of its own. The policy's `safeReply` from the verdict always wins. |
-| `inspectToolDefinitions` | `true` | Check tool definitions and remove blocked tools. A tool removed this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is removed locally (reason `TOOL_WITHHELD`). |
-| `toolServer` | `langchain` | Name recorded as the tools' source. Definitions are remembered per source and name, so a later change is caught. |
+| `safeReply` | `Sorry, I can't help with that.` | What the user sees when something is stopped and the firewall sends no reply of its own. |
+| `inspectToolDefinitions` | `true` | Check tool definitions and remove blocked tools. A tool removed this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is refused without asking the server (reason `TOOL_WITHHELD`). |
+| `toolServer` | `langchain` | The name sent as the tools' source, with their definitions, calls and results, so a later change to a tool is caught. An empty string sends none. |
+| `gatedTools` | none | Names of tools that need a verified person. This and the next two can only add protection: when your policy has a setting for the tool, the policy's is used. |
+| `sensitiveTools` | none | Names of tools that return sensitive records. |
+| `toolTypes` | none | What kind of tool each one is, by name, for example `{ send_invoice: 'SEND_EMAIL' }`. |
 | `checks` | all on | Turn single checks off: `{ userInput, toolCalls, toolResults, finalResponse }`. |
 | `onVerdict` | none | Called with `{ phase, sessionId, verdict, toolName?, blockedTools? }` for every check. |
-| `failOpen` | `false` | When a check can't be done because Autessa can't be reached, times out (including a 408), fails on its side (5xx), is still too busy after the client's retries (429), sends an unreadable answer or takes longer than `timeout`: `false` throws and the run fails; `true` carries on unchecked. A setup error always fails the run, whatever this is set to: a missing, wrong or revoked key (`AuthError`), a key without permission (`PermissionError`), an account out of credit (`BudgetError`), or a request Autessa rejects (`ValidationError`, `NotFoundError`). |
+| `failOpen` | `false` | When a check can't be made because Autessa can't be reached, times out (including a 408), fails on its side (5xx), is still too busy after the client's retries (429) or takes longer than `timeout`: `false` throws and the run fails; `true` carries on without that check. Any other error always fails the run: a missing, wrong or revoked key (`AuthError`), a key without permission (`PermissionError`), an account out of credit (`BudgetError`), a request Autessa rejects (`ValidationError`, `NotFoundError`), a refused session, or an answer that can't be read as a verdict. |
 | `timeout` | the client's (30 s per attempt) | Longest one check may take, in milliseconds, retries included. Running out of time follows `failOpen`. |
 | `onChallenge` | none | Lets the person answer an "Ask to verify" (CHALLENGE) on their message or on a tool call, through your own masked input. See below. |
-| `store` | in memory, in this middleware | Where a duress answer is remembered for the rest of the session: `{ get(key), set(key, value) }` with string values, sync or async. The default keeps at most 1,000 sessions (the least recently used is forgotten first), is lost on restart, isn't shared between workers, and starts empty when you build a new middleware. See below. |
 
 #### Answering a challenge (`onChallenge`)
 
 When the policy asks the person to verify (CHALLENGE) on their message (`USER_INPUT`) or on a tool call (`TOOL_CALL`),
-the middleware calls `onChallenge` with `{ phase, sessionId, challengeId, prompt, methods, toolName?, verdict }`. Show
-`prompt` in your own masked input and return what the person typed:
+the middleware calls `onChallenge` with `{ phase, sessionId, challengeId, prompt, methods, toolName?, verdict }`.
+Show `prompt` in your own masked input and return what the person typed (or `null` to cancel).
 
 ```ts
 autessaFirewallMiddleware({
@@ -164,26 +170,16 @@ autessaFirewallMiddleware({
 ```
 
 - The answer goes straight to Autessa's verify endpoint (`POST /clients/aaf/challenge/verify`). It is never added to
-  the agent's messages, sent to the model, another check or `onVerdict`.
-- On a pass, the request that was waiting runs: the model is called (`USER_INPUT`), or the tool call is kept and runs
-  (`TOOL_CALL`). No extra check is made: a run with a challenge makes the same checks as one without, plus one verify.
-- A wrong answer, a cancel (`null`), or a locked session stops the request just as without a hook
-  (the run ends with the challenge prompt; a tool call is removed). `timeout` limits the verify call, not the person.
-- The duress word passes like the real word, as in an Autessa agent, so whoever is watching can't tell. The request
-  that was waiting doesn't run: a tool call stays in the model's message but the tool never runs, and the model gets
-  `That isn't available right now.` as its result; a message isn't answered, and the run ends with the same text.
-  For the rest of that session no challenge is asked again (the request gets the same answer), and the tool the duress
-  answer guarded never runs, even if the firewall now allows it. Nothing the model or the user sees mentions duress.
-  If verify can't run, the run fails, or with `failOpen` the request stops: it never runs unverified.
-- **Share the duress memory with a `store`.** "For the rest of that session" is kept in `store` (by default in
-  this middleware only). The firewall keeps the same rule on its side: every later step in the session that it would
-  have challenged comes back stopped, from any worker and after a restart. The store is a second layer that also
-  stops the guarded tool locally; a restart, another worker, or a middleware built per user or per conversation
-  without a shared `store` doesn't have it. Pass
-  one backed by Redis or your database, for example `autessaFirewallMiddleware({ onChallenge, store: { get: (k) => redis.get(k), set: (k, v) => redis.set(k, v) } })`.
-- Without `onChallenge`, nothing changes: the run ends with the challenge prompt.
+  the agent's messages, sent to the model, another check or `onVerdict`, or logged.
+- On a pass, the same step is checked again, once, and the new answer decides. It can still stop the step.
+  If that check can't be made, the step is stopped, even with `failOpen`.
+- A wrong answer, a cancel, a locked session or a verify call that fails stops the step, as without `onChallenge`.
+  `timeout` limits the verify call, not the person.
+- The person is asked about one step of a conversation at a time.
+- You can ask with LangGraph's `interrupt()`. Your checkpointer then stores the value you resume with, which is the
+  person's answer.
 
-When a tool call is removed or the reply is replaced, the model's message keeps everything else: its other content blocks (reasoning, the tool calls that were allowed), `response_metadata`, `usage_metadata` and `additional_kwargs`. When the reply itself is stopped, its reasoning is dropped too, since it can hold the stopped text.
+When the reply is replaced, the model's message keeps everything else: its tool calls, its other content blocks, `response_metadata`, `usage_metadata` and `additional_kwargs`. Its reasoning is dropped, since it can hold the stopped text.
 
 ### `AutessaRetriever`
 
@@ -213,9 +209,10 @@ const agent = createAgent({ model, tools: toolkit.getTools(), middleware: [autes
 | `client` | env `AUTESSA_API_KEY` | The key decides which tools appear. |
 | `include` | `['builtin', 'tenant']` | Built-in feature tools (search, Drive, SMS, email, approvals), your company's tools, or both. |
 | `only` / `exclude` | all | Pick tools by name. |
-| `sessionId` | none | Ties tool runs to a conversation. Optional: the one-off check of the definitions at load uses a fresh random id when you give none. |
+| `sessionId` | none | Ties tool runs to a conversation. The one-off check of the definitions at load uses a fresh random id. |
 | `inspectDefinitions` | `true` | Check the definitions with the firewall when loading and drop blocked tools. |
 | `policyName` | default policy | Policy for that check. |
+| `firewall` | one with the same key | The `Firewall` that makes that check. |
 
 When a tool reports an error, or Autessa rejects the call's input (an unknown id, a bad argument), the model receives
 `{"error": ...}` as the tool's text, so it can explain or try something else. Errors the model can't fix (the key,
