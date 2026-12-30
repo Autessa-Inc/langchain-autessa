@@ -7,7 +7,7 @@ export type MissingSession = 'refuse' | 'per_call';
 export class MissingSessionError extends TypeError {
   constructor(passWhat: string) {
     super(
-      'Autessa firewall needs a conversation id so holds, tries and approvals stay with one conversation. ' +
+      'Autessa firewall needs a conversation id so what is held stays with one conversation. ' +
         `${passWhat} To check each call on its own instead, set missingSession: 'per_call'.`,
     );
     this.name = 'MissingSessionError';
@@ -31,7 +31,7 @@ export async function missingSessionId(mode: MissingSession, passWhat: string, k
   if (!warned) {
     warned = true;
     console.warn(
-      "Autessa firewall: no conversation id, so each call is checked as a new conversation; holds, tries and approvals won't carry across turns.",
+      "Autessa firewall: no conversation id, so each call is checked as a new conversation, and nothing carries across turns.",
     );
   }
   return known ?? randomUUID();

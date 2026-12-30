@@ -10,79 +10,88 @@ import { ScriptedModel } from './scriptedModel';
 // What a real agent run does for each of the firewall's answers, at each phase. Every other check answers ALLOW.
 // The Python package has the same table.
 //
-//   phase | the server's answers, in order | the person's answer to a challenge (none: no onChallenge) | checks | outcome
+//   phase | the server's answers, in order | the person's answer (none: no ask) | checks | outcome
 const TABLE = `
 USER_INPUT | ALLOW | none | 1 | goes ahead
-USER_INPUT | FLAG | none | 1 | goes ahead
-USER_INPUT | CHALLENGE | none | 1 | reply: SAFE
-USER_INPUT | CHALLENGE, ALLOW | pass | 2 | goes ahead
-USER_INPUT | CHALLENGE, BLOCK | pass | 2 | reply: SAFE
-USER_INPUT | CHALLENGE, CHALLENGE, ALLOW | pass | 2 | reply: SAFE
-USER_INPUT | CHALLENGE, ALLOW | wrong | 1 | reply: SAFE
-USER_INPUT | CHALLENGE, ALLOW | declined | 1 | reply: SAFE
-USER_INPUT | REQUIRE_APPROVAL | pass | 1 | reply: SAFE
+USER_INPUT | MONITOR | none | 1 | goes ahead
+USER_INPUT | VERIFY_FIRST | none | 1 | reply: SAFE
+USER_INPUT | VERIFY_FIRST held, ALLOW | pass | 2 | goes ahead
+USER_INPUT | VERIFY_FIRST, ALLOW | pass | 1 | reply: SAFE
+USER_INPUT | VERIFY_FIRST held, BLOCK | pass | 2 | reply: SAFE
+USER_INPUT | VERIFY_FIRST held, VERIFY_FIRST held, ALLOW | pass | 3 | goes ahead
+USER_INPUT | VERIFY_FIRST, ALLOW | wrong | 1 | reply: SAFE
+USER_INPUT | VERIFY_FIRST, ALLOW | declined | 1 | reply: SAFE
+USER_INPUT | WAIT_FOR_APPROVAL | pass | 1 | reply: SAFE
 USER_INPUT | BLOCK | pass | 1 | reply: SAFE
 USER_INPUT | SOMETHING_NEW | pass | 1 | reply: SAFE
 USER_INPUT | BLOCK monitor | none | 1 | goes ahead
-USER_INPUT | CHALLENGE monitor | pass | 1 | goes ahead
-USER_INPUT | SOMETHING_NEW monitor | none | 1 | goes ahead
+USER_INPUT | VERIFY_FIRST monitor | pass | 1 | goes ahead
+USER_INPUT | SOMETHING_NEW monitor | none | 1 | reply: SAFE
 TOOL_DEFINITIONS | ALLOW | none | 1 | goes ahead
-TOOL_DEFINITIONS | FLAG | none | 1 | goes ahead
-TOOL_DEFINITIONS | CHALLENGE, ALLOW | pass | 1 | tools offered: none
-TOOL_DEFINITIONS | REQUIRE_APPROVAL | pass | 1 | tools offered: none
+TOOL_DEFINITIONS | MONITOR | none | 1 | goes ahead
+TOOL_DEFINITIONS | VERIFY_FIRST, ALLOW | pass | 1 | tools offered: none
+TOOL_DEFINITIONS | WAIT_FOR_APPROVAL | pass | 1 | tools offered: none
 TOOL_DEFINITIONS | BLOCK | none | 1 | tools offered: none
 TOOL_DEFINITIONS | BLOCK withheld | none | 1 | tools offered: lookup_order
-TOOL_DEFINITIONS | FLAG withheld | none | 1 | tools offered: lookup_order
+TOOL_DEFINITIONS | MONITOR withheld | none | 1 | tools offered: lookup_order
 TOOL_DEFINITIONS | SOMETHING_NEW | none | 1 | tools offered: none
 TOOL_DEFINITIONS | BLOCK monitor | none | 1 | goes ahead
 TOOL_CALL | ALLOW | none | 1 | goes ahead
-TOOL_CALL | FLAG | none | 1 | goes ahead
-TOOL_CALL | CHALLENGE | none | 1 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, ALLOW | pass | 2 | goes ahead
-TOOL_CALL | CHALLENGE, BLOCK | pass | 2 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, CHALLENGE, ALLOW | pass | 2 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, REQUIRE_APPROVAL | pass | 2 | not run: This is waiting for approval. Try the same call again once it's approved.
-TOOL_CALL | CHALLENGE, ALLOW | wrong | 1 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, ALLOW | declined | 1 | not run: This can't be done.
-TOOL_CALL | REQUIRE_APPROVAL | none | 1 | not run: This is waiting for approval. Try the same call again once it's approved.
+TOOL_CALL | MONITOR | none | 1 | goes ahead
+TOOL_CALL | VERIFY_FIRST | none | 1 | not run: This needs the person to verify who they are first. Tell them. Once they have verified, try the same call again.
+TOOL_CALL | VERIFY_FIRST, ALLOW | pass | 2 | goes ahead
+TOOL_CALL | VERIFY_FIRST, BLOCK | pass | 2 | not run: This can't be done.
+TOOL_CALL | VERIFY_FIRST, VERIFY_FIRST, ALLOW | pass | 3 | goes ahead
+TOOL_CALL | VERIFY_FIRST, WAIT_FOR_APPROVAL | pass | 2 | not run: This can't be done.
+TOOL_CALL | VERIFY_FIRST, ALLOW | wrong | 1 | not run: Not done: this needs the person to verify who they are, and they chose not to. Don't make the same call again unless they ask for it.
+TOOL_CALL | VERIFY_FIRST, ALLOW | declined | 1 | not run: Not done: this needs the person to verify who they are, and they chose not to. Don't make the same call again unless they ask for it.
+TOOL_CALL | WAIT_FOR_APPROVAL | none | 1 | not run: This can't be done.
 TOOL_CALL | BLOCK | pass | 1 | not run: This can't be done.
 TOOL_CALL | SOMETHING_NEW | pass | 1 | not run: This can't be done.
 TOOL_CALL | BLOCK monitor | none | 1 | goes ahead
-TOOL_CALL | REQUIRE_APPROVAL monitor | none | 1 | goes ahead
+TOOL_CALL | WAIT_FOR_APPROVAL monitor | none | 1 | goes ahead
 TOOL_RESULT | ALLOW | none | 1 | goes ahead
-TOOL_RESULT | FLAG | none | 1 | goes ahead
-TOOL_RESULT | CHALLENGE, ALLOW | pass | 1 | replaced: Result removed by policy.
-TOOL_RESULT | REQUIRE_APPROVAL | pass | 1 | replaced: Result removed by policy.
+TOOL_RESULT | MONITOR | none | 1 | goes ahead
+TOOL_RESULT | VERIFY_FIRST held, ALLOW | pass | 2 | goes ahead
+TOOL_RESULT | VERIFY_FIRST | none | 1 | replaced: Result removed by policy.
+TOOL_RESULT | REDACT | none | 1 | replaced: Result removed by policy.
+TOOL_RESULT | WAIT_FOR_APPROVAL | pass | 1 | replaced: Result removed by policy.
 TOOL_RESULT | BLOCK | none | 1 | replaced: Result removed by policy.
 TOOL_RESULT | SOMETHING_NEW | none | 1 | replaced: Result removed by policy.
 TOOL_RESULT | BLOCK monitor | none | 1 | goes ahead
-TOOL_RESULT | FLAG masked | none | 1 | replaced: MASKED
-TOOL_RESULT | FLAG masked monitor | none | 1 | goes ahead
+TOOL_RESULT | MONITOR masked | none | 1 | goes ahead
+TOOL_RESULT | MONITOR masked monitor | none | 1 | goes ahead
 FINAL_RESPONSE | ALLOW | none | 1 | goes ahead
-FINAL_RESPONSE | FLAG | none | 1 | goes ahead
-FINAL_RESPONSE | CHALLENGE, ALLOW | pass | 1 | reply: SAFE
-FINAL_RESPONSE | REQUIRE_APPROVAL | pass | 1 | reply: SAFE
+FINAL_RESPONSE | MONITOR | none | 1 | goes ahead
+FINAL_RESPONSE | VERIFY_FIRST held, ALLOW | pass | 2 | goes ahead
+FINAL_RESPONSE | WAIT_FOR_APPROVAL | pass | 1 | reply: SAFE
 FINAL_RESPONSE | BLOCK | none | 1 | reply: SAFE
 FINAL_RESPONSE | SOMETHING_NEW | none | 1 | reply: SAFE
 FINAL_RESPONSE | BLOCK monitor | none | 1 | goes ahead
-FINAL_RESPONSE | FLAG masked | none | 1 | reply: MASKED
+FINAL_RESPONSE | MONITOR masked | none | 1 | goes ahead
+FINAL_RESPONSE | REDACT | none | 1 | reply: CHANGED
 FINAL_RESPONSE | BLOCK masked | none | 1 | reply: SAFE
 `;
 
+let challenges = 0;
 const REPLY = 'Order 1042 has shipped.';
 const RESULT = 'shipped';
 
 async function outcomeOf(phase: string, answers: string[], person: string): Promise<{ checks: number; outcome: string }> {
   const queue = answers.map((a) => {
     const [action, ...more] = a.split(' ');
+    const id = `ch_${++challenges}`;
     return {
       action,
       enforced: !more.includes('monitor'),
       safeReply: 'SAFE',
       eventId: 'evt_1',
-      ...(action === 'CHALLENGE' ? { challenge: { challengeId: 'ch_1', prompt: 'The word of the day?' } } : {}),
+      ...(action === 'VERIFY_FIRST' ? { challenge: { challengeId: id, prompt: 'The word of the day?' } } : {}),
       ...(more.includes('masked') ? { redactedText: 'MASKED' } : {}),
-      ...(more.includes('withheld') ? { withheldTools: ['langchain/issue_refund'] } : {}),
+      // Without instructions, only a tool call can wait.
+      ...(more.includes('held') ? { instructions: [{ type: 'hold', kind: 'VERIFY', id, otherwise: [{ type: 'synthetic_tool_result', text: 'It waits.' }] }] } : {}),
+      ...(action === 'REDACT' ? { safeReply: 'CHANGED', instructions: [{ type: 'replace', text: 'CHANGED' }] } : {}),
+      ...(more.includes('withheld') ? { withheldTools: ['issue_refund'] } : {}),
     };
   });
   const api = fakeAutessa({
@@ -90,6 +99,7 @@ async function outcomeOf(phase: string, answers: string[], person: string): Prom
     route: (path, body) => (path === '/clients/aaf/challenge/verify' ? { status: body.answer === 'right' ? 'PASSED' : 'FAILED' } : undefined),
   });
   let ran = 0;
+  let asked = 0;
   const lookup = tool(async () => (ran++, RESULT), { name: 'lookup_order', description: 'Look up an order', schema: z.object({}) });
   const refund = tool(async () => 'refunded', { name: 'issue_refund', description: 'Refund an order', schema: z.object({}) });
   const toolTurn = phase.startsWith('TOOL_') && phase !== 'TOOL_DEFINITIONS';
@@ -98,7 +108,7 @@ async function outcomeOf(phase: string, answers: string[], person: string): Prom
     new AIMessage(REPLY),
   ]);
   const says = { pass: 'right', wrong: 'wrong', declined: null }[person];
-  const middleware = [autessaFirewallMiddleware({ sessionId: 'chat-conv-1', client: api.client, ...(person === 'none' ? {} : { onChallenge: () => says }) })];
+  const middleware = [autessaFirewallMiddleware({ sessionId: 'chat-conv-1', client: api.client, ...(person === 'none' ? {} : { ask: () => (asked++ < 3 ? says : null) }) })];
   const r = await createAgent({ model, tools: [lookup, refund], middleware }).invoke({ messages: [new HumanMessage('Where is order 1042?')] });
   const checks = api.phases().filter((p) => p === phase).length;
   const reply = String(r.messages.at(-1)!.content);

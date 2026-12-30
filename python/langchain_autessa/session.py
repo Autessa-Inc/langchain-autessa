@@ -9,7 +9,16 @@ import threading
 import uuid
 from typing import Literal
 
-__all__ = ["MissingSession", "MissingSessionError", "check_missing_session", "missing_session_id"]
+from langgraph.config import get_config
+
+__all__ = [
+    "MissingSession",
+    "MissingSessionError",
+    "check_missing_session",
+    "missing_session_id",
+    "say_if_no_firewall_id",
+    "thread_id_of",
+]
 
 #: ``refuse`` raises :class:`MissingSessionError`; ``per_call`` checks each call as a new conversation.
 MissingSession = Literal["refuse", "per_call"]
@@ -17,6 +26,7 @@ MissingSession = Literal["refuse", "per_call"]
 _log = logging.getLogger("langchain_autessa")
 _warn_lock = threading.Lock()
 _warned = False
+_said_no_firewall_id = False
 
 
 class MissingSessionError(ValueError):
@@ -38,7 +48,7 @@ def missing_session_id(mode: MissingSession, pass_what: str, *, known: str | Non
     global _warned
     if mode != "per_call":
         raise MissingSessionError(
-            "Autessa firewall needs a conversation id so holds, tries and approvals stay with one conversation. "
+            "Autessa firewall needs a conversation id so what is held for one person never counts for another. "
             f"{pass_what} To check each call on its own instead, set missing_session='per_call'."
         )
     with _warn_lock:
@@ -46,6 +56,29 @@ def missing_session_id(mode: MissingSession, pass_what: str, *, known: str | Non
     if first:
         _log.warning(
             "Autessa firewall: no conversation id, so each call is checked as a new conversation; "
-            "holds, tries and approvals won't carry across turns."
+            "nothing carries across turns."
         )
     return known or str(uuid.uuid4())
+
+
+def thread_id_of() -> str | None:
+    """The ``configurable.thread_id`` of the run this is called in."""
+    try:
+        value = (get_config().get("configurable") or {}).get("thread_id")
+    except Exception:  # noqa: BLE001 - outside a run there is no config
+        return None
+    return str(value) if value else None
+
+
+def say_if_no_firewall_id(firewall_id: str | None) -> None:
+    """Say once, at start-up, that no check can be made."""
+    global _said_no_firewall_id
+    if (firewall_id or "").strip():
+        return
+    with _warn_lock:
+        first, _said_no_firewall_id = not _said_no_firewall_id, True
+    if first:
+        _log.error(
+            "Autessa firewall: no firewall_id, so every check will fail. Pass firewall_id=, or set AUTESSA_FIREWALL_ID. "
+            "It is on the external agent's page in Autessa."
+        )

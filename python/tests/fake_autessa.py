@@ -11,10 +11,12 @@ from typing import Any
 import httpx
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from langchain_core.outputs import ChatGenerationChunk
 
 from autessa.firewall import AsyncFirewall, Firewall
-from autessa.firewall.testing import ScenarioServer
+from autessa.firewall._result import verdict_of
+from autessa.firewall.testing import SCENARIO_FIREWALL_ID, ScenarioServer
 from langchain_autessa import AutessaFirewallMiddleware
 
 INSPECT = "/clients/aaf/inspect"
@@ -36,9 +38,49 @@ class ScriptedModel(GenericFakeChatModel):
         self.seen.append(list(messages))
         return super()._generate(messages, *args, **kwargs)
 
+    def _stream(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Any:
+        """Everything in one chunk, its tool calls too."""
+        whole = self._generate(messages).generations[0].message
+        calls = [
+            {"name": c["name"], "args": json.dumps(c["args"]), "id": c["id"], "index": n, "type": "tool_call_chunk"}
+            for n, c in enumerate(whole.tool_calls)
+        ]
+        chunk = ChatGenerationChunk(message=AIMessageChunk(content=whole.content, id=whole.id, tool_call_chunks=calls))
+        if run_manager is not None:
+            run_manager.on_llm_new_token(chunk.text, chunk=chunk)
+        yield chunk
+
 
 def scripted(*replies: AIMessage) -> ScriptedModel:
     return ScriptedModel(messages=iter(replies), seen=[], tools=[])
+
+
+class FakeFirewall(Firewall):
+    """The SDK's client, with ``rule(phase, fields)`` in place of the server: an answer, or an error to raise."""
+
+    def __init__(self, rule: Any = None) -> None:
+        super().__init__("k:s", firewall_id="fw_test")
+        self.rule = rule or (lambda phase, fields: {"action": "ALLOW"})
+        self.calls: list[tuple[str, str, Json]] = []
+
+    def inspect(self, session_id: str, phase: Any, **fields: Any) -> Any:
+        self.calls.append((session_id, phase, fields))
+        out = self.rule(phase, fields)
+        if isinstance(out, Exception):
+            raise out
+        return verdict_of(out, phase)
+
+
+class FakeAsyncFirewall(AsyncFirewall):
+    """The same for async agents."""
+
+    def __init__(self, rule: Any = None) -> None:
+        super().__init__("k:s", firewall_id="fw_test")
+        self._sync = FakeFirewall(rule)
+        self.calls = self._sync.calls
+
+    async def inspect(self, session_id: str, phase: Any, **fields: Any) -> Any:
+        return self._sync.inspect(session_id, phase, **fields)
 
 
 class FakeAutessa:
@@ -73,9 +115,10 @@ class FakeAutessa:
 def middleware(transport: Any, is_async: bool, **options: Any) -> AutessaFirewallMiddleware:
     """The middleware with the real client of one kind, on ``transport``."""
     if is_async:
-        client = AsyncFirewall("k:s", max_attempts=1, http_client=httpx.AsyncClient(transport=transport))
+        client = AsyncFirewall("k:s", firewall_id=SCENARIO_FIREWALL_ID, max_attempts=1, http_client=httpx.AsyncClient(transport=transport))
         return AutessaFirewallMiddleware(async_firewall=client, **options)
-    return AutessaFirewallMiddleware(firewall=Firewall("k:s", max_attempts=1, http_client=httpx.Client(transport=transport)), **options)
+    client = Firewall("k:s", firewall_id=SCENARIO_FIREWALL_ID, max_attempts=1, http_client=httpx.Client(transport=transport))
+    return AutessaFirewallMiddleware(firewall=client, **options)
 
 
 def agent_of(model: Any, tools: Sequence[Any], mw: AutessaFirewallMiddleware, **options: Any) -> Any:

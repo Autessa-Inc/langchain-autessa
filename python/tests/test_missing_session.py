@@ -7,19 +7,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import respx
+from fake_autessa import FakeAsyncFirewall, FakeFirewall
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 
 from autessa.agents import Agents, AsyncAgents
-from autessa.firewall import Firewall, InspectResult
-from langchain_autessa import AutessaAgent, AutessaFirewallMiddleware, AutessaToolkit, MissingSessionError
+from autessa.firewall import Firewall
+from langchain_autessa import AutessaAgent, AutessaFirewallMiddleware, MissingSessionError
 from langchain_autessa import session as session_module
 
 BASE = "https://api.test"
@@ -30,20 +30,6 @@ INSPECT = f"{BASE}/clients/aaf/inspect"
 @pytest.fixture(autouse=True)
 def fresh_warning():
     session_module._warned = False
-
-
-class FakeFirewall:
-    def __init__(self):
-        self.calls: list[tuple[str, str]] = []
-
-    def inspect(self, session_id, phase, **fields):
-        self.calls.append((session_id, phase))
-        return InspectResult.model_validate({"action": "ALLOW"})
-
-
-class FakeAsyncFirewall(FakeFirewall):
-    async def inspect(self, session_id, phase, **fields):  # type: ignore[override]
-        return FakeFirewall.inspect(self, session_id, phase, **fields)
 
 
 def state(text="hi", id=None):
@@ -80,7 +66,7 @@ async def test_no_id_refuses_in_async_hooks():
 @respx.mock
 def test_no_id_makes_no_http_request():
     route = respx.post(INSPECT).mock(return_value=httpx.Response(200, json={"action": "ALLOW"}))
-    mw = AutessaFirewallMiddleware(firewall=Firewall(KEY, base_url=BASE))
+    mw = AutessaFirewallMiddleware(firewall=Firewall(KEY, firewall_id="fw_1", base_url=BASE))
     with pytest.raises(ValueError):
         mw.before_model(state(), None)
     assert route.call_count == 0
@@ -149,19 +135,6 @@ def test_concurrent_conversations_never_share_an_id():
     assert len(ids) == 8 and len(set(ids)) == 8
 
 
-def test_per_call_never_waits_for_an_approval():
-    """The call could not be found again."""
-    fw = FakeFirewall()
-    fw.inspect = lambda session_id, phase, **f: InspectResult.model_validate({"action": "REQUIRE_APPROVAL", "eventId": "evt_1"})  # type: ignore[method-assign]
-    call = SimpleNamespace(tool_call={"id": "c1", "name": "refund", "args": {}}, runtime=None, state=state())
-
-    def told(**options):
-        return AutessaFirewallMiddleware(firewall=fw, **options).wrap_tool_call(call, lambda request: pytest.fail("ran")).content
-
-    assert told(missing_session="per_call") == "This can't be done."
-    assert told(session_id="chat-conv-1") == "This is waiting for approval. Try the same call again once it's approved."
-
-
 def test_bad_option_value_is_rejected():
     with pytest.raises(ValueError, match="missing_session"):
         AutessaFirewallMiddleware(firewall=FakeFirewall(), missing_session="share")  # type: ignore[arg-type]
@@ -219,37 +192,3 @@ def test_agent_per_call_starts_a_new_conversation_each_time(caplog):
 def test_agent_bad_option_value_is_rejected():
     with pytest.raises(ValueError):
         _agent(missing_session="share")
-
-
-# -- AutessaToolkit -------------------------------------------------------------------------------
-
-
-class _Tool:
-    name = "drive_search"
-    description = "Search Drive."
-    title = None
-    input_schema: dict[str, Any] = {}
-
-
-class _Tools:
-    client = None
-
-    def list(self, include=None):
-        return [_Tool()]
-
-
-class _Guard:
-    def __init__(self):
-        self.sessions: list[str] = []
-
-    def check_tool_definitions(self, session_id, defs, policy_name=None):
-        self.sessions.append(session_id)
-        return InspectResult.model_validate({"action": "ALLOW"})
-
-
-def test_toolkit_checks_definitions_under_a_fresh_id_whatever_session_the_tools_run_in():
-    guard = _Guard()
-    for _ in range(2):
-        AutessaToolkit.from_api(agent_tools=_Tools(), async_agent_tools=None, firewall=guard, session_id="chat-conv-9")  # type: ignore[arg-type]
-    assert len(guard.sessions) == 2 and guard.sessions[0] != guard.sessions[1]
-    assert all(guard.sessions) and "chat-conv-9" not in guard.sessions

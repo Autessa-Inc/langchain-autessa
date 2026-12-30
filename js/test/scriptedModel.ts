@@ -14,10 +14,10 @@ export class ScriptedModel extends BaseChatModel {
   _llmType(): string {
     return 'scripted';
   }
-  override bindTools(tools: Array<{ name?: string }>): any {
+  override bindTools(tools: Array<{ name?: string }>, settings?: object): any {
     const m = new ScriptedModel(this.replies, this.calls);
     m.boundTools = tools.map((t) => String(t.name));
-    return m;
+    return m.withConfig((settings ?? {}) as object); // as the real chat models do
   }
   async _generate(messages: BaseMessage[]): Promise<ChatResult> {
     this.calls.push({ messages, tools: this.boundTools });

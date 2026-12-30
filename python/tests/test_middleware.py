@@ -4,23 +4,23 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import respx
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelResponse
+from langchain.agents.structured_output import ToolStrategy
+from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 
-from fake_autessa import FakeAutessa, agent_of, middleware, scripted
+from fake_autessa import FakeAsyncFirewall, FakeAutessa, FakeFirewall, agent_of, middleware, scripted
 from fake_autessa import run as run_both
 from langgraph.checkpoint.memory import MemorySaver
+from pydantic import BaseModel
 
 from autessa.core import (
     AuthError,
@@ -35,8 +35,10 @@ from autessa.core import (
     ServerError,
     ValidationError,
 )
-from autessa.firewall import InspectResult
+from autessa.core.models import InspectRequest
+from autessa.firewall import UNCHECKED_CALL, Firewall
 from langchain_autessa import DEFAULT_SAFE_REPLY, AutessaFirewallMiddleware, tool_definitions_from
+from langchain_autessa import session as session_module
 
 BLOCKED_CALL = "This can't be done."
 REMOVED = "[message removed by policy]"
@@ -57,24 +59,7 @@ def model(*replies: AIMessage) -> FakeModel:
     return FakeModel(messages=iter(replies))
 
 
-class FakeFirewall:
-    def __init__(self, rule=None):
-        self.rule = rule or (lambda phase, f: {"action": "ALLOW"})
-        self.calls: list[tuple[str, str, dict]] = []
-
-    def inspect(self, session_id, phase, **fields):
-        self.calls.append((session_id, phase, fields))
-        out = self.rule(phase, fields)
-        if isinstance(out, Exception):
-            raise out
-        return InspectResult.model_validate(out)
-
-
-class FakeAsyncFirewall(FakeFirewall):
-    async def inspect(self, session_id, phase, **fields):  # type: ignore[override]
-        return FakeFirewall.inspect(self, session_id, phase, **fields)
-
-
+BOTH = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 ran: list[str] = []
 
 
@@ -102,13 +87,13 @@ def last_text(result):
 
 def screened(mw, message):
     """The model's message as the middleware lets it into the conversation."""
-    request = SimpleNamespace(runtime=None, state={"messages": []}, tools=[])
+    request = ModelRequest(model=model(), messages=[], state={"messages": []})
     return mw.wrap_model_call(request, lambda _: ModelResponse(result=[message])).result[-1]
 
 
-def run(fw, m, tools=(), text="Where is order 1042?", **opts):
+def run(fw, m, tools=(), text="Where is order 1042?", response_format=None, **opts):
     ran.clear()
-    agent = create_agent(m, tools=list(tools), middleware=[AutessaFirewallMiddleware(firewall=fw, **opts)])
+    agent = create_agent(m, tools=list(tools), response_format=response_format, middleware=[AutessaFirewallMiddleware(firewall=fw, **opts)])
     return agent.invoke({"messages": [HumanMessage(text)]}, {"configurable": {"thread_id": "chat-conv-7"}})
 
 
@@ -121,8 +106,8 @@ def test_injection_blocked_before_the_model():
     assert fw.calls[0][0] == "chat-conv-7"  # thread_id is the session
 
 
-def test_monitor_mode_and_flag_pass_through():
-    fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "enforced": False} if p == "USER_INPUT" else {"action": "FLAG"})
+def test_what_is_only_recorded_passes_through():
+    fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "enforced": False} if p == "USER_INPUT" else {"action": "MONITOR"})
     assert last_text(run(fw, model(AIMessage("It ships tomorrow.")))) == "It ships tomorrow."
     assert phases(fw) == ["USER_INPUT", "FINAL_RESPONSE"]
 
@@ -140,9 +125,10 @@ def _card_rule(p, f):
     return {"action": "ALLOW"}
 
 
-def _mask_rule(p, f):
+def _redact_rule(p, f):
     if p == "FINAL_RESPONSE" and "4111" in f["text"]:
-        return {"action": "ALLOW", "redactedText": "The card is [CARD_NUMBER]."}
+        rest = "The card is [CARD_NUMBER]."
+        return {"action": "REDACT", "enforced": True, "safeReply": rest, "instructions": [{"type": "replace", "text": rest}]}
     return {"action": "ALLOW"}
 
 
@@ -151,8 +137,8 @@ def _stream_agent(fw, *, async_fw=False):
     return create_agent(model(AIMessage("The card is 4111111111111111.", id="ai-1")), tools=[], middleware=[mw])
 
 
-@pytest.mark.parametrize("rule, shown", [(_card_rule, DEFAULT_SAFE_REPLY), (_mask_rule, "The card is [CARD_NUMBER].")])
-@pytest.mark.parametrize("mode", ["updates", "values"])
+@pytest.mark.parametrize("rule, shown", [(_card_rule, DEFAULT_SAFE_REPLY), (_redact_rule, "The card is [CARD_NUMBER].")])
+@pytest.mark.parametrize("mode", ["updates", "values", "messages"])
 def test_streamed_updates_and_values_never_show_a_stopped_reply(mode, rule, shown):
     chunks = list(
         _stream_agent(FakeFirewall(rule)).stream(
@@ -163,8 +149,8 @@ def test_streamed_updates_and_values_never_show_a_stopped_reply(mode, rule, show
     assert shown in repr(chunks)
 
 
-@pytest.mark.parametrize("rule, shown", [(_card_rule, DEFAULT_SAFE_REPLY), (_mask_rule, "The card is [CARD_NUMBER].")])
-@pytest.mark.parametrize("mode", ["updates", "values"])
+@pytest.mark.parametrize("rule, shown", [(_card_rule, DEFAULT_SAFE_REPLY), (_redact_rule, "The card is [CARD_NUMBER].")])
+@pytest.mark.parametrize("mode", ["updates", "values", "messages"])
 async def test_async_streamed_updates_and_values_never_show_a_stopped_reply(mode, rule, shown):
     agent = _stream_agent(FakeAsyncFirewall(rule), async_fw=True)
     chunks = [
@@ -195,7 +181,7 @@ def test_a_blocked_tool_call_never_runs_and_stays_paired_with_its_result():
 
 
 def test_tool_result_blocked_is_withheld():
-    fw = FakeFirewall(lambda p, f: {"action": "BLOCK"} if p == "TOOL_RESULT" and "4111" in f["result"] else {"action": "ALLOW"})
+    fw = FakeFirewall(lambda p, f: {"action": "BLOCK"} if p == "TOOL_RESULT" and "4111" in str(f["result"]) else {"action": "ALLOW"})
     m = model(
         AIMessage("", tool_calls=[{"name": "lookup_order", "args": {"order_id": "1042"}, "id": "call_1"}]),
         AIMessage("Your order has shipped."),
@@ -208,33 +194,52 @@ def test_tool_result_blocked_is_withheld():
     assert phases(fw) == ["USER_INPUT", "TOOL_DEFINITIONS", "TOOL_CALL", "TOOL_RESULT", "FINAL_RESPONSE"]
 
 
-def test_tool_definitions_withhold_named_tool_and_cache():
-    def rule(p, f):
-        if p == "TOOL_DEFINITIONS":
-            return {"action": "BLOCK", "findings": [{"code": "TOOL_POISONING", "kind": "TOOL_POISONING", "toolName": "refund"}]}
-        return {"action": "ALLOW"}
+@BOTH
+async def test_the_tool_list_is_sent_again_only_when_it_or_the_settings_changed(is_async):
+    version = [1]
 
-    fw = FakeFirewall(rule)
-    m = model(
-        AIMessage("", tool_calls=[{"name": "lookup_order", "args": {"order_id": "1"}, "id": "c1"}]),
-        AIMessage("Done."),
-    )
-    events = []
-    result = run(fw, m, tools=[lookup_order, refund], on_verdict=events.append)
-    assert last_text(result) == "Done."
-    assert FakeModel.bound == [["lookup_order"], ["lookup_order"]]  # refund withheld on every model call
-    assert phases(fw).count("TOOL_DEFINITIONS") == 1  # cached for the same tool set
-    tool_def_call = [c for c in fw.calls if c[1] == "TOOL_DEFINITIONS"][0]
-    assert {d["name"] for d in tool_def_call[2]["tools"]} == {"lookup_order", "refund"}
-    assert all(d["server"] == "langchain" for d in tool_def_call[2]["tools"])
-    assert [e.blocked_tools for e in events if e.phase == "TOOL_DEFINITIONS"] == [["refund"]]
+    def rule(p, body):
+        if p == "TOOL_DEFINITIONS" and version[0] == 1:
+            return {"action": "BLOCK", "withheldTools": ["refund"], "configVersion": 1}
+        return {"action": "ALLOW", "configVersion": version[0]}
+
+    api, events = FakeAutessa(rule), []
+    mw = middleware(api.transport, is_async, on_verdict=events.append)
+    for turn, offered in ((1, ["lookup_order"]), (1, ["lookup_order"]), (2, ["lookup_order", "refund"])):
+        version[0] = turn
+        m = scripted(AIMessage("Done."))
+        await run_both(agent_of(m, [lookup_order, refund], mw), is_async, "Hi there")
+        assert m.tools == [offered]
+    lists = api.sent("TOOL_DEFINITIONS")
+    assert len(lists) == 2 and {d["name"] for d in lists[0]["tools"]} == {"lookup_order", "refund"}
+    assert not any("server" in d for d in lists[0]["tools"])
+    assert [e.blocked_tools for e in events if e.phase == "TOOL_DEFINITIONS"] == [["refund"], []]
 
 
-def test_checks_can_be_turned_off_and_extra_fields_sent():
+def test_a_tool_list_that_cannot_be_checked_fails_the_run_unless_failing_open():
+    fw = FakeFirewall(lambda p, f: ServerError("down", status=503) if p == "TOOL_DEFINITIONS" else {"action": "ALLOW"})
+    with pytest.raises(ServerError):
+        run(fw, model(AIMessage("x")), tools=[refund])
+    assert last_text(run(fw, model(AIMessage("fine")), tools=[refund], fail_open=True)) == "fine" and FakeModel.bound == [["refund"]]
+
+
+def test_checks_can_be_turned_off_and_what_is_known_is_sent():
     fw = FakeFirewall()
-    run(fw, model(AIMessage("hi")), checks={"final_response": False}, policy_name="support", profile="fast", session_id="s-1")
-    assert phases(fw) == ["USER_INPUT"]
-    assert fw.calls[0][0] == "s-1" and fw.calls[0][2]["policy_name"] == "support" and fw.calls[0][2]["profile"] == "fast"
+    known = {"firewall_id": "fw_2", "call_id": "call_1", "voice": True, "origin": {"country": "US"}, "subject_id": "ana"}
+    run(fw, model(AIMessage("hi")), checks={"final_response": False}, session_id="s-1", **known)
+    assert [(c[0], c[1]) for c in fw.calls] == [("s-1", "USER_INPUT")] and fw.calls[0][2] == {**known, "text": "Where is order 1042?"}
+    # They can come from the run too, for one agent that serves everybody.
+    run(fw, model(AIMessage("hi")), subject_id=lambda runtime: "ben", call_id=lambda runtime: None, origin=lambda runtime: None)
+    assert fw.calls[-1][2]["subject_id"] == "ben" and "call_id" not in fw.calls[-1][2]
+
+
+@pytest.mark.parametrize("off,left", [("tool_calls", "TOOL_RESULT"), ("tool_results", "TOOL_CALL")])
+def test_the_checks_of_a_tool_can_be_turned_off_one_by_one(off, left):
+    fw, events = FakeFirewall(), []
+    m = model(AIMessage("", tool_calls=[{"name": "refund", "args": {"order_id": "1", "amount": 1}, "id": "c1"}]), AIMessage("Done."))
+    run(fw, m, tools=[refund], checks={off: False}, on_verdict=events.append)
+    assert ran == ["refund"] and [p for p in phases(fw) if p in ("TOOL_CALL", "TOOL_RESULT")] == [left]
+    assert [e.phase for e in events if e.tool_name] == [left]
 
 
 def test_fail_open_false_raises_and_true_carries_on():
@@ -244,15 +249,12 @@ def test_fail_open_false_raises_and_true_carries_on():
     assert last_text(run(FakeFirewall(err), model(AIMessage("fine")), fail_open=True)) == "fine"
 
 
-#: Errors that mean Autessa couldn't answer (unreachable, timed out, failed on its side, still too busy after the
-#: client's retries): these follow fail_open.
+#: Errors that mean Autessa couldn't answer (unreachable, timed out, failed on its side): these follow fail_open.
 OUTAGES = [
     AutessaConnectionError("Could not reach Autessa."),
     AutessaTimeoutError("Timed out.", code="TIMEOUT"),
     ServerError("down", status=503),
     ServerError("broken", status=500),
-    RateLimitError("Too many requests.", status=429, code="RATE_LIMITED"),
-    AutessaError("Request timeout.", status=408, code="REQUEST_TIMEOUT"),
 ]
 
 #: Setup and request errors: fail_open never hides these.
@@ -263,6 +265,9 @@ SETUP_ERRORS = [
     ValidationError("Bad request.", status=400, code="BAD_REQUEST"),
     ValidationError("Unprocessable.", status=422, code="UNPROCESSABLE"),
     NotFoundError("No such policy.", status=404, code="NOT_FOUND"),
+    RateLimitError("Too many requests.", status=429, code="RATE_LIMITED"),
+    RateLimitError("Too many new sessions.", status=429, code="SESSION_RATE_LIMITED"),
+    AutessaError("Request timeout.", status=408, code="REQUEST_TIMEOUT"),
     ConfigError("No API key. Set AUTESSA_API_KEY.", code="MISSING_API_KEY"),
 ]
 
@@ -306,13 +311,10 @@ async def test_async_fail_open_carries_on_when_autessa_is_down():
 def test_fail_open_never_hides_a_setup_error_at_a_later_check():
     """A key revoked mid-conversation: the tool call check fails, so the tool never runs unchecked."""
     fw = FakeFirewall(lambda p, f: AuthError("Key revoked.", status=401) if p == "TOOL_CALL" else {"action": "ALLOW"})
-    m = model(AIMessage("", tool_calls=[{"name": "refund", "args": {"order_id": "1042", "amount": 500}, "id": "call_1"}]))
-    with pytest.raises(AuthError):
-        run(fw, m, tools=[refund], fail_open=True)
-    assert ran == []
+    call = AIMessage("", tool_calls=[{"name": "refund", "args": {"order_id": "1042", "amount": 500}, "id": "call_1"}])
+    result = run(fw, model(call, AIMessage("Sorry.")), tools=[refund], fail_open=True)
+    assert ran == [] and result["messages"][-2].content == UNCHECKED_CALL
 
-
-BOTH = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 
 
 @BOTH
@@ -329,7 +331,16 @@ async def test_a_rejected_key_from_the_server_is_raised_with_its_hint_even_with_
 
 
 @BOTH
-@pytest.mark.parametrize("status", [503, 429, 408])
+@pytest.mark.parametrize("status", [429, 408])
+async def test_too_many_requests_through_the_real_client_are_a_refusal(status, is_async):
+    api = FakeAutessa(lambda p, body: (status, {"error": {"code": "NOPE", "message": "Rejected."}}))
+    with pytest.raises(AutessaError) as raised:
+        await run_both(agent_of(scripted(), [], middleware(api.transport, is_async, fail_open=True)), is_async, "hi")
+    assert raised.value.status == status
+
+
+@BOTH
+@pytest.mark.parametrize("status", [503, 500])
 async def test_autessa_unable_to_answer_through_the_real_client_follows_fail_open(status, is_async):
     api = FakeAutessa(lambda p, body: (status, {"error": {"code": "UNAVAILABLE"}}))
     mw = middleware(api.transport, is_async, fail_open=True)
@@ -379,7 +390,7 @@ async def test_signs_session_ids_itself_when_it_is_given_the_secret(is_async, fr
         monkeypatch.setenv("AUTESSA_SESSION_SECRET", secret)
     start = respx.post(path="/clients/aaf/session/start").mock(return_value=httpx.Response(500))
     inspect = respx.post(path="/clients/aaf/inspect").mock(return_value=httpx.Response(200, json={"action": "ALLOW"}))
-    mw = AutessaFirewallMiddleware(api_key="k:s", **({} if from_env else {"session_secret": secret}))
+    mw = AutessaFirewallMiddleware(api_key="k:s", firewall_id="fw_1", **({} if from_env else {"session_secret": secret}))
     await run_both(agent_of(scripted(AIMessage("hi")), [], mw), is_async, "hi", "thread-99")
     assert start.call_count == 0
     assert [json.loads(c.request.content)["sessionId"].startswith("aafs1.") for c in inspect.calls] == [True, True]
@@ -404,35 +415,21 @@ async def test_settings_for_one_tool_are_sent_with_the_call_and_its_result(is_as
 
 
 @BOTH
-async def test_tool_settings_are_left_out_when_there_are_none_and_so_is_an_empty_server(is_async):
-    sent = await _sent_about_the_tool(is_async, gated_tools=["another_tool"], tool_server="")
+async def test_tool_settings_and_the_server_are_left_out_when_there_are_none(is_async):
+    sent = await _sent_about_the_tool(is_async, gated_tools=["another_tool"])
     for phase in ("TOOL_CALL", "TOOL_RESULT"):
         assert not {"toolGated", "toolDisclosure", "toolType", "toolServer"} & set(sent[phase])
     assert "server" not in sent["TOOL_DEFINITIONS"]["tools"][0]
-    assert (await _sent_about_the_tool(is_async))["TOOL_CALL"]["toolServer"] == "langchain"
-
-
-class SlowAsyncFirewall(FakeFirewall):
-    async def inspect(self, session_id, phase, **fields):  # type: ignore[override]
-        await asyncio.sleep(5)
-        return InspectResult.model_validate({"action": "ALLOW"})
-
-
-async def test_async_timeout_follows_fail_open():
-    def agent(**opts):
-        return create_agent(model(AIMessage("fine")), tools=[], middleware=[AutessaFirewallMiddleware(session_id="chat-conv-1", async_firewall=SlowAsyncFirewall(), timeout=0.05, **opts)])
-
-    with pytest.raises(AutessaTimeoutError):
-        await agent().ainvoke({"messages": [HumanMessage("hi")]})
-    result = await agent(fail_open=True).ainvoke({"messages": [HumanMessage("hi")]})
-    assert last_text(result) == "fine"
-    with pytest.raises(ValueError):
-        AutessaFirewallMiddleware(timeout=0)
+    by_name = await _sent_about_the_tool(is_async, tool_server={"lookup_order": "orders", "other": "files"})
+    assert by_name["TOOL_CALL"]["toolServer"] == by_name["TOOL_DEFINITIONS"]["tools"][0]["server"] == "orders"
 
 
 def test_timeout_is_passed_to_the_clients_it_makes():
     mw = AutessaFirewallMiddleware(api_key="kid:sec", timeout=4.5)
     assert mw.firewall._client.timeout == 4.5 and mw.async_firewall._client.timeout == 4.5
+    assert AutessaFirewallMiddleware(api_key="kid:sec").firewall._client.timeout == 30
+    with pytest.raises(ValueError):
+        AutessaFirewallMiddleware(timeout=0)
 
 
 def test_replaced_reply_keeps_metadata():
@@ -473,22 +470,22 @@ async def test_async_agent():
 def test_tool_definitions_from_formats():
     defs = tool_definitions_from([lookup_order, {"type": "function", "function": {"name": "x", "description": "d", "parameters": {"type": "object"}}}, {"nope": 1}])
     assert defs[0]["name"] == "lookup_order" and "order_id" in defs[0]["inputSchema"]["properties"]
-    assert defs[1] == {"name": "x", "description": "d", "inputSchema": {"type": "object"}, "server": "langchain"}
+    assert defs[1] == {"name": "x", "description": "d", "inputSchema": {"type": "object"}}
     assert len(defs) == 2
 
 
-def test_policy_safe_reply_wins_over_the_default():
+def test_the_configs_own_reply_wins_over_the_default():
     fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "safeReply": "Please call us to change card details."} if p == "FINAL_RESPONSE" else {"action": "ALLOW"})
     result = run(fw, model(AIMessage("The card is 4111111111111111.")), safe_reply="I can't share that.")
     assert last_text(result) == "Please call us to change card details."
 
 
-def test_policy_safe_reply_for_input():
+def test_the_configs_own_reply_for_input():
     fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "safeReply": "I can't help with account takeovers."} if p == "USER_INPUT" else {"action": "ALLOW"})
     assert last_text(run(fw, model(AIMessage("unused")), safe_reply="Nope.")) == "I can't help with account takeovers."
 
 
-def test_monitor_mode_never_rewrites_with_redacted_text():
+def test_what_is_only_recorded_changes_nothing():
     fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "enforced": False, "safeReply": "No.", "redactedText": "Card [MASKED]."})
     result = run(fw, model(AIMessage("Card 4111111111111111.")))
     assert last_text(result) == "Card 4111111111111111."
@@ -519,7 +516,7 @@ def _joined(messages: list[Any]) -> str:
     return " | ".join(str(m.content) for m in messages)
 
 
-@pytest.mark.parametrize("action", ["BLOCK", "CHALLENGE", "REQUIRE_APPROVAL"])
+@pytest.mark.parametrize("action", ["BLOCK", "SOMETHING_NEW"])
 def test_stopped_user_message_never_reaches_the_model_later(action):
     def rule(p, f):
         if p == "USER_INPUT" and f["text"] == STOPPED:
@@ -547,45 +544,19 @@ async def test_stopped_user_message_removed_async():
     assert next(x for x in turn1["messages"] if x.id == "h1").content == REMOVED
 
 
-def test_stopped_message_kept_in_monitor_mode():
+def test_a_message_that_is_only_recorded_is_kept():
     fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "enforced": False})
     m = seen_model(AIMessage("ok"))
     run(fw, m, text=STOPPED)
     assert SeenModel.seen[0][-1].content == STOPPED
 
 
-def test_reply_with_an_ssn_is_delivered_masked():
-    fw = FakeFirewall(lambda p, f: {"action": "FLAG", "redactedText": "The SSN on file is [SSN]."} if p == "FINAL_RESPONSE" else {"action": "ALLOW"})
-    result = run(fw, model(AIMessage("The SSN on file is 900-12-3456.", id="ai-1")))
-    assert last_text(result) == "The SSN on file is [SSN]."
-    assert "900-12-3456" not in _joined(result["messages"])
-    assert len([x for x in result["messages"] if isinstance(x, AIMessage)]) == 1  # replaced in place
-
-
-def test_user_message_masked_for_the_model_now_and_next_turn():
-    fw = FakeFirewall(
-        lambda p, f: {"action": "FLAG", "redactedText": "My SSN is [SSN]."}
-        if p == "USER_INPUT" and "900-12-3456" in f["text"]
-        else {"action": "ALLOW"}
-    )
-    m = seen_model(AIMessage("Thanks."), AIMessage("Done."))
-    agent = create_agent(m, tools=[], middleware=[AutessaFirewallMiddleware(firewall=fw)])
-    config = {"configurable": {"thread_id": "chat-conv-r"}}
-    turn1 = agent.invoke({"messages": [HumanMessage("My SSN is 900-12-3456.", id="h1")]}, config)
-    assert SeenModel.seen[0][-1].content == "My SSN is [SSN]."
-    agent.invoke({"messages": [*turn1["messages"], HumanMessage("Anything else?", id="h2")]}, config)
-    assert "900-12-3456" not in _joined(SeenModel.seen[1])
-
-
-def test_tool_result_passed_on_masked():
-    fw = FakeFirewall(lambda p, f: {"action": "ALLOW", "redactedText": "Order 1042: shipped. Card on file [CARD]."} if p == "TOOL_RESULT" else {"action": "ALLOW"})
-    m = seen_model(
-        AIMessage("", tool_calls=[{"name": "lookup_order", "args": {"order_id": "1042"}, "id": "call_1"}]),
-        AIMessage("Shipped."),
-    )
-    run(fw, m, tools=[lookup_order])
-    tool_msg = next(x for x in SeenModel.seen[1] if isinstance(x, ToolMessage))
-    assert tool_msg.content == "Order 1042: shipped. Card on file [CARD]." and tool_msg.tool_call_id == "call_1"
+def test_redacted_text_is_only_advice():
+    fw = FakeFirewall(lambda p, f: {"action": "MONITOR", "enforced": True, "redactedText": "[MASKED]"})
+    m = seen_model(AIMessage("", tool_calls=[{"name": "lookup_order", "args": {"order_id": "1042"}, "id": "call_1"}]), AIMessage("The SSN is 900-12-3456."))
+    result = run(fw, m, tools=[lookup_order], text="My SSN is 900-12-3456.")
+    assert "MASKED" not in _joined(result["messages"]) + _joined(SeenModel.seen[1])
+    assert last_text(result) == "The SSN is 900-12-3456."
 
 
 @tool(response_format="content_and_artifact")
@@ -594,17 +565,73 @@ def read_card(order_id: str) -> tuple[str, dict]:
     return f"Order {order_id}: card 4111111111111111", {"card": "4111111111111111"}
 
 
-def test_masked_tool_result_drops_the_unmasked_artifact():
-    fw = FakeFirewall(lambda p, f: {"action": "ALLOW", "redactedText": "Order 1042: card [CARD]"} if p == "TOOL_RESULT" else {"action": "ALLOW"})
-    m = seen_model(
-        AIMessage("", tool_calls=[{"name": "read_card", "args": {"order_id": "1042"}, "id": "call_1"}]),
-        AIMessage("Done."),
-    )
+def test_a_stopped_result_takes_its_artifact_with_it():
+    fw = FakeFirewall(lambda p, f: {"action": "BLOCK"} if p == "TOOL_RESULT" else {"action": "ALLOW"})
+    m = seen_model(AIMessage("", tool_calls=[{"name": "read_card", "args": {"order_id": "1042"}, "id": "call_1"}]), AIMessage("Done."))
     result = run(fw, m, tools=[read_card])
-    tool_msg = next(x for x in result["messages"] if isinstance(x, ToolMessage))
-    assert tool_msg.content == "Order 1042: card [CARD]"
-    assert tool_msg.artifact is None
     assert "4111111111111111" not in repr(result["messages"])
+
+
+def test_a_result_is_checked_as_the_object_the_model_reads():
+    @tool
+    def orders() -> dict:
+        """List orders."""
+        return {"orders": [{"id": 1}, {"id": 2}]}
+
+    fw = FakeFirewall()
+    run(fw, model(AIMessage("", tool_calls=[{"name": "orders", "args": {}, "id": "c1"}]), AIMessage("Two.")), tools=[orders])
+    (sent,) = [f for _, p, f in fw.calls if p == "TOOL_RESULT"]
+    assert sent["result"].root == {"orders": [{"id": 1}, {"id": 2}]} and sent["args"] == {}
+
+
+class Answer(BaseModel):
+    card: str
+
+
+def test_a_structured_answer_read_from_a_stopped_reply_goes_too():
+    reply = AIMessage('{"card": "4111"}', additional_kwargs={"parsed": Answer(card="4111")})
+    response = ModelResponse(result=[reply], structured_response=Answer(card="4111"))
+    for rule, kept in ((_card_rule, False), (lambda p, f: {"action": "ALLOW"}, True)):
+        mw = AutessaFirewallMiddleware(session_id="chat-conv-1", firewall=FakeFirewall(rule))
+        got = mw.wrap_model_call(ModelRequest(model=model(), messages=[], state={"messages": []}), lambda _: response)
+        assert (got.structured_response is not None) is kept and ("4111" in repr(got)) is kept
+
+
+def test_a_structured_answer_made_by_a_tool_call_is_no_call_of_a_tool():
+    call = AIMessage("", tool_calls=[{"name": "Answer", "args": {"card": "none"}, "id": "c1"}])
+    result = run(FakeFirewall(lambda p, f: {"action": "BLOCK"} if p == "TOOL_CALL" else {"action": "ALLOW"}), model(call), response_format=ToolStrategy(Answer))
+    assert result["structured_response"] == Answer(card="none")
+
+
+@pytest.mark.parametrize("stream_tokens", [False, True])
+def test_tokens_are_streamed_before_the_check_only_when_you_ask_for_it(stream_tokens):
+    mw = AutessaFirewallMiddleware(firewall=FakeFirewall(_card_rule), stream_tokens=stream_tokens)
+    agent = create_agent(model(AIMessage("The card is 4111111111111111.", id="ai-1")), tools=[], middleware=[mw])
+    chunks = list(agent.stream({"messages": [HumanMessage("Card?")]}, {"configurable": {"thread_id": "chat-conv-7"}}, stream_mode="messages"))
+    assert ("4111" in "".join(str(c.content) for c, _ in chunks)) is stream_tokens
+    assert DEFAULT_SAFE_REPLY in [c.content for c, _ in chunks] or stream_tokens
+
+
+def test_without_a_firewall_id_it_says_so_and_nothing_is_sent(monkeypatch, caplog):
+    monkeypatch.delenv("AUTESSA_FIREWALL_ID", raising=False)
+    monkeypatch.setattr(session_module, "_said_no_firewall_id", False)
+    sent = []
+    http = httpx.Client(transport=httpx.MockTransport(lambda r: sent.append(r) or httpx.Response(200, json={"action": "ALLOW"})))
+    fw = Firewall("k:s", http_client=http)
+    with pytest.raises(ValidationError, match="external agent"):
+        run(fw, model(AIMessage("x")), fail_open=True)
+    assert "no firewall_id" in caplog.text and sent == []
+    monkeypatch.setenv("AUTESSA_FIREWALL_ID", "fw_env")
+    assert AutessaFirewallMiddleware(api_key="k:s").firewall.firewall_id == "fw_env"
+
+
+@BOTH
+async def test_only_fields_the_firewall_takes_are_sent(is_async):
+    api = FakeAutessa(lambda p, body: None)
+    m = scripted(AIMessage("", tool_calls=[{"name": "lookup_order", "args": {"order_id": "7"}, "id": "c1"}]), AIMessage("ok"))
+    await run_both(agent_of(m, [lookup_order], middleware(api.transport, is_async)), is_async, "order 7?")
+    known = {field.alias or name for name, field in InspectRequest.model_fields.items()}
+    assert api.calls and all(set(body) <= known for _, body in api.calls)
 
 
 def _blocks_stopped(p, body):

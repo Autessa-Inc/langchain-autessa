@@ -2,6 +2,32 @@
 
 All notable changes to the Python package are listed here. This project uses semantic versioning.
 
+## 0.5.0 (unreleased)
+
+The firewall works with one config for each agent. **You have to change:**
+
+- Pass `firewall_id=` (or set `AUTESSA_FIREWALL_ID`): the ID of your external agent in Autessa. `policy_name` and `profile` are gone, also on `AutessaToolkit`. Without an ID an error is logged at start-up, and nothing goes ahead.
+- `on_challenge` is now `ask`. It gets the SDK's `VerifyQuestion`, and is called again after a wrong answer. `ChallengeEvent` is gone.
+- `redacted_text` never takes the place of a message, a reply or a result any more, and `redacted_text_of` is gone. A reply that has to change comes from the agent's config (`REDACT`).
+- No server name is made up any more: `tool_server` has no default, and `tool_definitions_from` adds none.
+- `stream_mode="messages"` gives each reply whole, once it is checked. `stream_tokens=True` brings the raw tokens back.
+- A tool call or a result that can't be checked doesn't fail the run any more: the model gets a text that says so.
+- `timeout` is for a whole check, retries included, and only for the clients the middleware makes.
+- `fail_open=True` no longer covers a 408 or a 429: too many requests or new conversations stop the step. A call or a result
+  that was held stays held when Autessa can't be reached.
+- The actions are called `MONITOR`, `REDACT` and `VERIFY_FIRST`, and the methods `AUTHENTICATOR_CODE` and `WORD_OF_THE_DAY`.
+
+New:
+
+- A tool call with a secret or a card number in it can run without it. Calls are checked as the model makes them, so the original is in no state, checkpoint or stream.
+- `ask` can pause the run with a LangGraph interrupt, and `on_verification` gets the open question, how verifying ended, why somebody can't verify, and until when they are locked out.
+- A result over a limit waits in memory until the person has verified. The tool doesn't run twice.
+- `call_id`, `voice` and `origin`, sent with every check. They and `subject_id` can be functions of the runtime. `tool_server` can be a dict with the server of each tool.
+- The result of a tool that returns a `Command` is checked, and a result that is JSON is checked as the object, so that limits can count its records.
+- The tool list is checked for each conversation, and again when the agent's settings change.
+- `AutessaToolkit` with a `firewall_id` runs Autessa's tools under the agent's settings on Autessa's side.
+- Needs the 0.5 Autessa packages.
+
 ## 0.2.0 (2026-12-16)
 
 `AutessaFirewallMiddleware` does what the firewall's answer says at every step, and works with signed sessions.

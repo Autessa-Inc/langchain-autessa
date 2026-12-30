@@ -1,13 +1,11 @@
-export { DEFAULT_SAFE_REPLY } from '@autessa/firewall';
+export { DEFAULT_SAFE_REPLY, Firewall, type VerificationOutcome, type VerifyAnswer, type VerifyQuestion } from '@autessa/firewall';
 export {
   autessaFirewallMiddleware,
-  redactedTextOf,
   TOOL_WITHHELD_VERDICT,
   type AutessaFirewallMiddlewareOptions,
-  type ChallengeEvent,
-  type OnChallenge,
   type VerdictEvent,
 } from './middleware';
+export { type Ask, type QuestionContext, type VerificationEvent } from './verification';
 export { MissingSessionError, type MissingSession } from './session';
 export { AutessaRetriever, hitToDocument, type AutessaRetrieverInput, type TableSource, type DriveSource } from './retriever';
 export { AutessaToolkit, agentToolToLangChain, type AutessaToolkitOptions } from './toolkit';

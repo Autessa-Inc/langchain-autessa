@@ -14,8 +14,8 @@ from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
+from fake_autessa import FakeFirewall
 
-from autessa.firewall import InspectResult
 from langchain_autessa import AutessaFirewallMiddleware
 
 PYTHON = Path(__file__).resolve().parent.parent
@@ -49,15 +49,6 @@ class _Model(GenericFakeChatModel):
         return self
 
 
-class _Firewall:
-    def __init__(self) -> None:
-        self.phases: list[str] = []
-
-    def inspect(self, session_id, phase, **fields):
-        self.phases.append(phase)
-        return InspectResult.model_validate({"action": "ALLOW"})
-
-
 @tool
 def lookup_order(order_id: str) -> str:
     """Find an order by its id."""
@@ -66,11 +57,11 @@ def lookup_order(order_id: str) -> str:
 
 def phases_checked() -> set[str]:
     """The phases the middleware sends in a run that reaches every point: a tool call, its result, then a reply."""
-    fw = _Firewall()
+    fw = FakeFirewall()
     m = _Model(messages=iter([AIMessage("", tool_calls=[{"name": "lookup_order", "args": {"order_id": "1042"}, "id": "c1"}]), AIMessage("It has shipped.")]))
     agent = create_agent(m, tools=[lookup_order], middleware=[AutessaFirewallMiddleware(firewall=fw)])
     agent.invoke({"messages": [HumanMessage("Where is order 1042?")]}, {"configurable": {"thread_id": "readme-test"}})
-    return set(fw.phases)
+    return {phase for _, phase, _ in fw.calls}
 
 
 def test_points_table_comes_before_the_quickstart():

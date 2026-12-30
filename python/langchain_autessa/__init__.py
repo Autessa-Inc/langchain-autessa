@@ -10,9 +10,8 @@ from .middleware import (
     DEFAULT_SAFE_REPLY,
     TOOL_WITHHELD_VERDICT,
     AutessaFirewallMiddleware,
-    ChallengeEvent,
     VerdictEvent,
-    redacted_text_of,
+    VerificationEvent,
     tool_definitions_from,
 )
 from .retriever import AutessaRetriever
@@ -20,16 +19,15 @@ from .session import MissingSessionError
 from .synth import AutessaSynthLoader
 from .toolkit import AutessaToolkit, agent_tool_to_langchain
 
-__version__ = "0.2.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "AutessaFirewallMiddleware",
     "MissingSessionError",
     "VerdictEvent",
+    "VerificationEvent",
     "TOOL_WITHHELD_VERDICT",
-    "ChallengeEvent",
     "DEFAULT_SAFE_REPLY",
-    "redacted_text_of",
     "tool_definitions_from",
     "AutessaRetriever",
     "AutessaToolkit",

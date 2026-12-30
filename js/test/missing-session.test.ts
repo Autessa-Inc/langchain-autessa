@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAgent } from 'langchain';
-import { AIMessage, HumanMessage, type ToolMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import { AutessaAgent, AutessaToolkit, MissingSessionError, autessaFirewallMiddleware } from '../src/index';
 import { resetMissingSessionWarning } from '../src/session';
 import { conversationOf, fakeAutessa } from './fakeAutessa';
@@ -82,14 +82,6 @@ describe('middleware without a conversation id', () => {
     expect(new Set(ids).size).toBe(8);
   });
 
-  it('per_call never waits for an approval: the call could not be found again', async () => {
-    const api = fakeAutessa({ verdicts: { TOOL_CALL: { action: 'REQUIRE_APPROVAL', enforced: true, eventId: 'evt_1' } } });
-    const call = { toolCall: { id: 'c1', name: 'issue_refund', args: {} }, runtime: {}, state: state() };
-    const run = async (options: object) => ((await (autessaFirewallMiddleware({ client: api.client, ...options }) as any).wrapToolCall(call, () => { throw new Error('ran'); })) as ToolMessage).content;
-    expect(await run({ missingSession: 'per_call' })).toBe("This can't be done.");
-    expect(await run({ sessionId: 'chat-conv-1' })).toBe("This is waiting for approval. Try the same call again once it's approved.");
-  });
-
   it('rejects another value at construction', () => {
     expect(() => autessaFirewallMiddleware({ missingSession: 'share' as never })).toThrow(/missingSession/);
   });
@@ -131,13 +123,21 @@ describe('AutessaAgent without a conversation id', () => {
 describe('AutessaToolkit', () => {
   const tools = [{ name: 'drive_search', description: 'Search Drive', inputSchema: { type: 'object', properties: {} }, source: 'BUILTIN' }];
 
-  it('checks the definitions under a fresh id each time, whatever sessionId the tools run in', async () => {
+  it('checks the tool list for its conversation, or under a fresh id when there is none yet', async () => {
     const api = fakeAutessa({ tools });
     await AutessaToolkit.fromApi({ client: api.client, sessionId: 'chat-conv-9' });
-    await AutessaToolkit.fromApi({ client: api.client, sessionId: 'chat-conv-9' });
-    const ids = inspects(api).map((c) => c.body.sessionId);
-    expect(ids).toHaveLength(2);
-    expect(ids.map(conversationOf)).not.toContain('chat-conv-9');
-    expect(ids[0]).not.toBe(ids[1]);
+    await AutessaToolkit.fromApi({ client: api.client });
+    await AutessaToolkit.fromApi({ client: api.client });
+    const ids = inspects(api).map((c) => conversationOf(c.body.sessionId));
+    expect(ids[0]).toBe('chat-conv-9');
+    expect(new Set(ids).size).toBe(3);
+  });
+
+  it('a tool that runs under the firewall needs a conversation id', async () => {
+    const api = fakeAutessa({ tools });
+    const [search] = (await AutessaToolkit.fromApi({ client: api.client })).getTools();
+    await expect(search!.invoke({})).rejects.toThrow(MissingSessionError);
+    await search!.invoke({}, { configurable: { thread_id: 'thread-1' } });
+    expect(api.calls.filter((c) => c.path.endsWith('/invoke')).map((c) => [conversationOf(c.body.sessionId), c.body.firewallId])).toEqual([['thread-1', 'fw_test']]);
   });
 });

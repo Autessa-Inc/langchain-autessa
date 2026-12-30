@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AutessaRetriever, AutessaToolkit, hitToDocument } from '../src/index';
-import { fakeAutessa } from './fakeAutessa';
+import { scenarioSessionId } from '@autessa/firewall/testing';
+import { fakeAutessa, withoutFirewallId } from './fakeAutessa';
 
 describe('AutessaRetriever', () => {
   it('searches a table column and returns Documents', async () => {
@@ -48,11 +49,12 @@ describe('AutessaToolkit', () => {
   it('loads tools, checks definitions and drops blocked ones', async () => {
     const api = fakeAutessa({
       tools: agentTools,
-      verdicts: { TOOL_DEFINITIONS: { action: 'BLOCK', enforced: true, findings: [{ kind: 'HIDDEN_INSTRUCTIONS', toolName: 'dump_table', action: 'BLOCK' }] } },
+      verdicts: { TOOL_DEFINITIONS: { action: 'BLOCK', enforced: true, withheldTools: ['dump_table'], findings: [{ kind: 'HIDDEN_INSTRUCTIONS', toolName: 'dump_table', action: 'BLOCK' }] } },
     });
     const kit = await AutessaToolkit.fromApi({ client: api.client, sessionId: 'chat-conv-1' });
     expect(kit.getTools().map((t) => t.name)).toEqual(['send_sms', 'drive_search']);
-    expect(api.calls[1]!.body.tools.map((t: any) => t.server)).toEqual(['autessa', 'autessa', 'autessa']);
+    expect(api.calls[1]!.body).toMatchObject({ firewallId: 'fw_test' });
+    expect(api.calls[1]!.body.tools.every((t: any) => !('server' in t))).toBe(true);
   });
 
   it('filters, skips the check, and invokes tools (errors returned as text)', async () => {
@@ -60,14 +62,14 @@ describe('AutessaToolkit', () => {
       tools: agentTools,
       invoke: (_name, body) => (body.input.to === '+15555550123' ? { output: { messageId: 'sms_1' }, isError: false } : { output: 'Not SMS capable', isError: true }),
     });
-    const kit = await AutessaToolkit.fromApi({ client: api.client, only: ['send_sms', 'drive_search'], exclude: ['drive_search'], inspectDefinitions: false, sessionId: 'conv-3' });
+    const kit = await AutessaToolkit.fromApi({ client: api.client, only: ['send_sms', 'drive_search'], exclude: ['drive_search'], inspectDefinitions: false, sessionId: 'conv-id-3' });
     const [sms] = kit.getTools();
     expect(api.phases()).toEqual([]);
     expect(await sms!.invoke({ to: '+15555550123', body: 'Shipped' })).toBe('{"messageId":"sms_1"}');
     expect(await sms!.invoke({ to: '+15555550000', body: 'Shipped' })).toBe('{"error":"Not SMS capable"}');
     const inv = api.calls.find((c) => c.path.endsWith('/invoke'))!;
     expect(inv.path).toBe('/clients/agent-tools/send_sms/invoke');
-    expect(inv.body).toEqual({ input: { to: '+15555550123', body: 'Shipped' }, sessionId: 'conv-3' });
+    expect(inv.body).toEqual({ input: { to: '+15555550123', body: 'Shipped' }, sessionId: scenarioSessionId('conv-id-3'), firewallId: 'fw_test' });
   });
 
   it('returns input errors to the model and throws key errors', async () => {
@@ -80,7 +82,8 @@ describe('AutessaToolkit', () => {
             ? new Response(JSON.stringify({ code: 'FORBIDDEN', message: "This key can't run agent tools." }), { status: 403, headers: { 'content-type': 'application/json' } })
             : undefined,
     });
-    const kit = await AutessaToolkit.fromApi({ client: api.client, inspectDefinitions: false });
+    const kit = await withoutFirewallId(() => AutessaToolkit.fromApi({ client: api.client }));
+    expect(api.phases()).toEqual([]);
     const byName = Object.fromEntries(kit.getTools().map((t) => [t.name, t]));
     // A bad argument (an unknown id) is the model's to fix: it reads the error instead of the run failing.
     expect(JSON.parse(await byName.drive_search!.invoke({ query: 'x' }))).toEqual({ error: 'Approval not found.' });

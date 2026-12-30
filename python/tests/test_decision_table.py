@@ -1,7 +1,7 @@
 # Copyright 2026 Autessa, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""What a real agent run does for each of the firewall's answers, at each phase. Every other check answers ALLOW.
-The JavaScript package has the same table."""
+"""What a real agent run does for each of the firewall's answers without instructions, at each phase. Every other check
+answers ALLOW."""
 
 from __future__ import annotations
 
@@ -10,65 +10,55 @@ from fake_autessa import FakeAutessa, agent_of, middleware, run, scripted
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 
-#   phase | the server's answers, in order | the person's answer to a challenge (none: no on_challenge) | checks | outcome
+#   phase | the server's answers, in order | the person's answer (none: no ask) | checks | outcome
 TABLE = """
 USER_INPUT | ALLOW | none | 1 | goes ahead
-USER_INPUT | FLAG | none | 1 | goes ahead
-USER_INPUT | CHALLENGE | none | 1 | reply: SAFE
-USER_INPUT | CHALLENGE, ALLOW | pass | 2 | goes ahead
-USER_INPUT | CHALLENGE, BLOCK | pass | 2 | reply: SAFE
-USER_INPUT | CHALLENGE, CHALLENGE, ALLOW | pass | 2 | reply: SAFE
-USER_INPUT | CHALLENGE, ALLOW | wrong | 1 | reply: SAFE
-USER_INPUT | CHALLENGE, ALLOW | declined | 1 | reply: SAFE
-USER_INPUT | REQUIRE_APPROVAL | pass | 1 | reply: SAFE
+USER_INPUT | MONITOR | none | 1 | goes ahead
+USER_INPUT | VERIFY_FIRST, ALLOW | pass | 1 | reply: SAFE
+USER_INPUT | REDACT | none | 1 | reply: SAFE
 USER_INPUT | BLOCK | pass | 1 | reply: SAFE
-USER_INPUT | SOMETHING_NEW | pass | 1 | reply: SAFE
-USER_INPUT | BLOCK monitor | none | 1 | goes ahead
-USER_INPUT | CHALLENGE monitor | pass | 1 | goes ahead
-USER_INPUT | SOMETHING_NEW monitor | none | 1 | goes ahead
+USER_INPUT | FLAG | none | 1 | reply: SAFE
+USER_INPUT | SOMETHING_NEW | none | 1 | reply: SAFE
+USER_INPUT | BLOCK recorded | none | 1 | goes ahead
+USER_INPUT | SOMETHING_NEW recorded | none | 1 | reply: SAFE
 TOOL_DEFINITIONS | ALLOW | none | 1 | goes ahead
-TOOL_DEFINITIONS | FLAG | none | 1 | goes ahead
-TOOL_DEFINITIONS | CHALLENGE, ALLOW | pass | 1 | tools offered: none
-TOOL_DEFINITIONS | REQUIRE_APPROVAL | pass | 1 | tools offered: none
+TOOL_DEFINITIONS | MONITOR | none | 1 | goes ahead
+TOOL_DEFINITIONS | VERIFY_FIRST | pass | 1 | tools offered: none
 TOOL_DEFINITIONS | BLOCK | none | 1 | tools offered: none
 TOOL_DEFINITIONS | BLOCK withheld | none | 1 | tools offered: lookup_order
-TOOL_DEFINITIONS | FLAG withheld | none | 1 | tools offered: lookup_order
+TOOL_DEFINITIONS | MONITOR withheld | none | 1 | tools offered: lookup_order
 TOOL_DEFINITIONS | SOMETHING_NEW | none | 1 | tools offered: none
-TOOL_DEFINITIONS | BLOCK monitor | none | 1 | goes ahead
+TOOL_DEFINITIONS | BLOCK recorded | none | 1 | goes ahead
 TOOL_CALL | ALLOW | none | 1 | goes ahead
-TOOL_CALL | FLAG | none | 1 | goes ahead
-TOOL_CALL | CHALLENGE | none | 1 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, ALLOW | pass | 2 | goes ahead
-TOOL_CALL | CHALLENGE, BLOCK | pass | 2 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, CHALLENGE, ALLOW | pass | 2 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, REQUIRE_APPROVAL | pass | 2 | not run: This is waiting for approval. Try the same call again once it's approved.
-TOOL_CALL | CHALLENGE, ALLOW | wrong | 1 | not run: This can't be done.
-TOOL_CALL | CHALLENGE, ALLOW | declined | 1 | not run: This can't be done.
-TOOL_CALL | REQUIRE_APPROVAL | none | 1 | not run: This is waiting for approval. Try the same call again once it's approved.
+TOOL_CALL | MONITOR | none | 1 | goes ahead
+TOOL_CALL | VERIFY_FIRST | none | 1 | not run: VERIFY
+TOOL_CALL | VERIFY_FIRST, ALLOW | pass | 2 | goes ahead
+TOOL_CALL | VERIFY_FIRST, BLOCK | pass | 2 | not run: This can't be done.
+TOOL_CALL | VERIFY_FIRST, VERIFY_FIRST, ALLOW | pass | 3 | goes ahead
+TOOL_CALL | VERIFY_FIRST, ALLOW | declined | 1 | not run: Not done: this needs the person to verify who they are, and they chose not to. Don't make the same call again unless they ask for it.
+TOOL_CALL | WAIT_FOR_APPROVAL | none | 1 | not run: This can't be done.
+TOOL_CALL | REDACT | none | 1 | not run: This can't be done.
 TOOL_CALL | BLOCK | pass | 1 | not run: This can't be done.
 TOOL_CALL | SOMETHING_NEW | pass | 1 | not run: This can't be done.
-TOOL_CALL | BLOCK monitor | none | 1 | goes ahead
-TOOL_CALL | REQUIRE_APPROVAL monitor | none | 1 | goes ahead
+TOOL_CALL | BLOCK recorded | none | 1 | goes ahead
 TOOL_RESULT | ALLOW | none | 1 | goes ahead
-TOOL_RESULT | FLAG | none | 1 | goes ahead
-TOOL_RESULT | CHALLENGE, ALLOW | pass | 1 | replaced: Result removed by policy.
-TOOL_RESULT | REQUIRE_APPROVAL | pass | 1 | replaced: Result removed by policy.
+TOOL_RESULT | MONITOR | none | 1 | goes ahead
 TOOL_RESULT | BLOCK | none | 1 | replaced: Result removed by policy.
+TOOL_RESULT | REDACT | none | 1 | replaced: Result removed by policy.
 TOOL_RESULT | SOMETHING_NEW | none | 1 | replaced: Result removed by policy.
-TOOL_RESULT | BLOCK monitor | none | 1 | goes ahead
-TOOL_RESULT | FLAG masked | none | 1 | replaced: MASKED
-TOOL_RESULT | FLAG masked monitor | none | 1 | goes ahead
+TOOL_RESULT | BLOCK recorded | none | 1 | goes ahead
+TOOL_RESULT | MONITOR masked | none | 1 | goes ahead
 FINAL_RESPONSE | ALLOW | none | 1 | goes ahead
-FINAL_RESPONSE | FLAG | none | 1 | goes ahead
-FINAL_RESPONSE | CHALLENGE, ALLOW | pass | 1 | reply: SAFE
-FINAL_RESPONSE | REQUIRE_APPROVAL | pass | 1 | reply: SAFE
+FINAL_RESPONSE | MONITOR | none | 1 | goes ahead
+FINAL_RESPONSE | VERIFY_FIRST, ALLOW | pass | 1 | reply: SAFE
+FINAL_RESPONSE | REDACT | none | 1 | reply: SAFE
 FINAL_RESPONSE | BLOCK | none | 1 | reply: SAFE
 FINAL_RESPONSE | SOMETHING_NEW | none | 1 | reply: SAFE
-FINAL_RESPONSE | BLOCK monitor | none | 1 | goes ahead
-FINAL_RESPONSE | FLAG masked | none | 1 | reply: MASKED
-FINAL_RESPONSE | BLOCK masked | none | 1 | reply: SAFE
+FINAL_RESPONSE | BLOCK recorded | none | 1 | goes ahead
+FINAL_RESPONSE | MONITOR masked | none | 1 | goes ahead
 """
 
+VERIFY = "This needs the person to verify who they are first. Tell them. Once they have verified, try the same call again."
 REPLY = "Order 1042 has shipped."
 RESULT = "shipped"
 
@@ -79,12 +69,11 @@ async def outcome_of(phase: str, answers: list[str], person: str, is_async: bool
         queue.append(
             {
                 "action": action,
-                "enforced": "monitor" not in more,
+                "enforced": "recorded" not in more,
                 "safeReply": "SAFE",
-                "eventId": "evt_1",
-                **({"challenge": {"challengeId": "ch_1", "prompt": "The word of the day?"}} if action == "CHALLENGE" else {}),
+                **({"challenge": {"challengeId": "ch_1", "prompt": "The word of the day?"}} if action == "VERIFY_FIRST" else {}),
                 **({"redactedText": "MASKED"} if "masked" in more else {}),
-                **({"withheldTools": ["langchain/issue_refund"]} if "withheld" in more else {}),
+                **({"withheldTools": ["issue_refund"]} if "withheld" in more else {}),
             }
         )
     api = FakeAutessa(
@@ -107,15 +96,15 @@ async def outcome_of(phase: str, answers: list[str], person: str, is_async: bool
     tool_turn = phase in ("TOOL_CALL", "TOOL_RESULT")
     call = AIMessage("", tool_calls=[{"id": "c1", "name": "lookup_order", "args": {}}])
     model = scripted(*([call] if tool_turn else []), AIMessage(REPLY))
-    says = {"pass": "right", "wrong": "wrong"}.get(person)
-    options = {} if person == "none" else {"on_challenge": lambda event: says}
+    says = {"pass": "right"}.get(person)
+    options = {} if person == "none" else {"ask": lambda question: says}
     agent = agent_of(model, [lookup_order, issue_refund], middleware(api.transport, is_async, **options))
     messages = (await run(agent, is_async, "Where is order 1042?"))["messages"]
     checks, reply = len(api.sent(phase)), messages[-1].content
     if tool_turn:
         result = next(m.content for m in messages if isinstance(m, ToolMessage))
         assert reply == REPLY  # the model is told, and the turn goes on
-        return checks, "goes ahead" if result == RESULT else f"{'replaced' if ran else 'not run'}: {result}"
+        return checks, "goes ahead" if result == RESULT else f"{'replaced' if ran else 'not run'}: {result.replace(VERIFY, 'VERIFY')}"
     if phase == "TOOL_DEFINITIONS":
         assert reply == REPLY
         offered = model.tools[0] if model.tools else []

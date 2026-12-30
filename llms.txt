@@ -10,6 +10,7 @@ Install: pip install langchain-autessa (Python); npm install @autessa/langchain 
 - Docs for LLMs: https://docs.autessa.com/llms.txt
 - Get an API key: https://builder.autessa.com/get-api-key
 - Key: the AUTESSA_API_KEY environment variable
+- Firewall: the AUTESSA_FIREWALL_ID environment variable names your external agent (its page in Autessa has the ID)
 
 ## Files
 - python/README.md

@@ -38,3 +38,21 @@ export function threadIdOf(runtime: unknown): string | undefined {
   return typeof id === 'string' && id ? id : undefined;
 }
 
+
+export const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+let toldNoId = false;
+
+/** Says once, at start-up, that no check can be made. */
+export function tellIfNoFirewallId(firewallId: string | undefined): void {
+  if (firewallId?.trim() || toldNoId) return;
+  toldNoId = true;
+  console.warn(
+    "Autessa firewall: no firewallId, so every check will fail. Pass { firewallId }, or set AUTESSA_FIREWALL_ID. It is on the external agent's page in Autessa.",
+  );
+}
+
+/** Lets a test see the warning again. */
+export function resetNoFirewallIdWarning(): void {
+  toldNoId = false;
+}

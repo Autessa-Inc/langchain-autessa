@@ -1,5 +1,17 @@
 import { scenarioSessionId } from '@autessa/firewall/testing';
 
+process.env['AUTESSA_FIREWALL_ID'] = 'fw_test';
+
+/** Runs `work` in an app that has set no firewall id. */
+export async function withoutFirewallId<T>(work: () => Promise<T> | T): Promise<T> {
+  delete process.env['AUTESSA_FIREWALL_ID'];
+  try {
+    return await work();
+  } finally {
+    process.env['AUTESSA_FIREWALL_ID'] = 'fw_test';
+  }
+}
+
 /** A fake Autessa API for tests: route by path and firewall phase, record every call except the session starts. */
 export interface FakeCall {
   path: string;

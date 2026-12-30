@@ -1,6 +1,6 @@
 # Copyright 2026 Autessa, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""A tool withheld from the model at TOOL_DEFINITIONS can't be called later in the same session.
+"""A tool the model wasn't given can't be called in the same session.
 The middleware refuses the call itself (no server call) and reports it like a BLOCK, reason TOOL_WITHHELD."""
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
+from fake_autessa import FakeAsyncFirewall, FakeFirewall
 
-from autessa.firewall import InspectResult
 from langchain_autessa import TOOL_WITHHELD_VERDICT, AutessaFirewallMiddleware, VerdictEvent
 
 #: What the model says once it was told the call can't be done.
@@ -38,22 +38,7 @@ def definitions(phase: str, fields: dict) -> dict:
     if phase != "TOOL_DEFINITIONS":
         return {"action": "ALLOW"}
     bad = any(t["name"] == "read_notes" and t["description"] == POISONED for t in fields["tools"])
-    return {"action": "BLOCK", "withheldTools": ["langchain/read_notes"]} if bad else {"action": "ALLOW"}
-
-
-class FakeFirewall:
-    def __init__(self, rule=definitions):
-        self.rule = rule
-        self.calls: list[tuple[str, str, dict]] = []
-
-    def inspect(self, session_id, phase, **fields):
-        self.calls.append((session_id, phase, fields))
-        return InspectResult.model_validate(self.rule(phase, fields))
-
-
-class FakeAsyncFirewall(FakeFirewall):
-    async def inspect(self, session_id, phase, **fields):  # type: ignore[override]
-        return FakeFirewall.inspect(self, session_id, phase, **fields)
+    return {"action": "BLOCK", "withheldTools": ["read_notes"]} if bad else {"action": "ALLOW"}
 
 
 ran: list[str] = []
@@ -93,7 +78,7 @@ def setup_function():
 
 
 def test_withheld_tool_is_refused_locally_and_reported_as_block():
-    fw = FakeFirewall()
+    fw = FakeFirewall(definitions)
     events: list[VerdictEvent] = []
     mw = AutessaFirewallMiddleware(firewall=fw, on_verdict=events.append)
     result = invoke(mw, model(call_to("read_notes"), AIMessage(AFTER)), [notes(POISONED), weather()])
@@ -111,7 +96,7 @@ def test_withheld_tool_is_refused_locally_and_reported_as_block():
 
 
 def test_tool_never_withheld_is_checked_by_the_server_and_runs():
-    fw = FakeFirewall()
+    fw = FakeFirewall(definitions)
     result = invoke(AutessaFirewallMiddleware(firewall=fw), model(call_to("get_weather"), AIMessage("21 degrees.")), [notes(POISONED), weather()], text="Weather?")
     assert ran == ["get_weather"]
     assert result["messages"][-1].content == "21 degrees."
@@ -119,7 +104,7 @@ def test_tool_never_withheld_is_checked_by_the_server_and_runs():
 
 
 def test_same_tool_in_another_session_is_unaffected():
-    fw = FakeFirewall()
+    fw = FakeFirewall(definitions)
     mw = AutessaFirewallMiddleware(firewall=fw)
     invoke(mw, model(call_to("read_notes"), AIMessage(AFTER)), [notes(POISONED), weather()], thread="conv-A")
     assert ran == []
@@ -130,8 +115,8 @@ def test_same_tool_in_another_session_is_unaffected():
     assert phases(fw, start) == ["USER_INPUT", "TOOL_DEFINITIONS", "TOOL_CALL", "TOOL_RESULT", "FINAL_RESPONSE"]
 
 
-def test_stays_refused_on_a_later_turn_when_definitions_come_from_the_cache():
-    fw = FakeFirewall()
+def test_stays_refused_on_a_later_turn_without_sending_the_list_again():
+    fw = FakeFirewall(definitions)
     mw = AutessaFirewallMiddleware(firewall=fw)
     invoke(mw, model(AIMessage("hello")), [notes(POISONED), weather()], text="hi", thread="conv-3")
     result = invoke(mw, model(call_to("read_notes", "c7"), AIMessage(AFTER)), [notes(POISONED), weather()], thread="conv-3")
@@ -142,7 +127,7 @@ def test_stays_refused_on_a_later_turn_when_definitions_come_from_the_cache():
 
 
 def test_forgotten_once_a_later_check_lets_its_definition_through():
-    fw = FakeFirewall()
+    fw = FakeFirewall(definitions)
     mw = AutessaFirewallMiddleware(firewall=fw)
     invoke(mw, model(call_to("read_notes"), AIMessage(AFTER)), [notes(POISONED), weather()], thread="conv-4")
     assert ran == []
@@ -150,19 +135,19 @@ def test_forgotten_once_a_later_check_lets_its_definition_through():
     assert ran == ["read_notes"]
 
 
-def test_monitor_mode_and_definition_check_off_refuse_nothing():
-    fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "enforced": False, "withheldTools": ["langchain/read_notes"]} if p == "TOOL_DEFINITIONS" else {"action": "ALLOW"})
+def test_what_is_only_recorded_and_a_check_that_is_off_refuse_nothing():
+    fw = FakeFirewall(lambda p, f: {"action": "BLOCK", "enforced": False, "withheldTools": ["read_notes"]} if p == "TOOL_DEFINITIONS" else {"action": "ALLOW"})
     invoke(AutessaFirewallMiddleware(firewall=fw), model(call_to("read_notes"), AIMessage("ok")), [notes(POISONED)])
     assert ran == ["read_notes"]
     ran.clear()
-    fw = FakeFirewall()
+    fw = FakeFirewall(definitions)
     invoke(AutessaFirewallMiddleware(firewall=fw, inspect_tool_definitions=False), model(call_to("read_notes"), AIMessage("ok")), [notes(POISONED)])
     assert ran == ["read_notes"]
     assert phases(fw) == ["USER_INPUT", "TOOL_CALL", "TOOL_RESULT", "FINAL_RESPONSE"]
 
 
 async def test_async_agent_refuses_too():
-    fw = FakeAsyncFirewall()
+    fw = FakeAsyncFirewall(definitions)
     events: list[VerdictEvent] = []
 
     async def on_verdict(e: VerdictEvent) -> None:
@@ -184,7 +169,7 @@ def test_a_handler_that_edits_the_verdict_does_not_change_what_later_events_see(
             seen.append(list(e.verdict.reasons))
             e.verdict.reasons.append("TAMPERED")
 
-    mw = AutessaFirewallMiddleware(firewall=FakeFirewall(), on_verdict=on_verdict)
+    mw = AutessaFirewallMiddleware(firewall=FakeFirewall(definitions), on_verdict=on_verdict)
     invoke(mw, model(call_to("read_notes"), AIMessage(AFTER)), [notes(POISONED), weather()], thread="conv-t1")
     invoke(mw, model(call_to("read_notes"), AIMessage(AFTER)), [notes(POISONED), weather()], thread="conv-t2")
     assert seen == [["TOOL_WITHHELD"], ["TOOL_WITHHELD"]]

@@ -84,7 +84,7 @@ class AutessaAgent(RunnableSerializable[AutessaAgentInput, str]):
     Each thread keeps its own conversation with the agent: the thread is the
     run's ``configurable.thread_id``, else ``session_id``. With neither, a run
     is refused (see ``missing_session``). Use :meth:`as_tool` to let another agent delegate to it.
-    The agent's firewall policy runs on the server, on every turn.
+    The agent's own firewall runs on the server, on every turn.
 
     Args:
         agent_id: The deployed agent's id. Your key must be allowed to use it.
